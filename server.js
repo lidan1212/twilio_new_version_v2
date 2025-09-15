@@ -83,10 +83,30 @@ const store = loadStore();
 // --- Database (Supabase/Postgres) ---
 let dbPool = null;
 if (process.env.DATABASE_URL) {
-  try {
-    dbPool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } });
-    console.log('[db] Connected pool');
-  } catch (e) { console.error('[db] init error', e); }
+  (async () => {
+    try {
+      // Force IPv4 by resolving the host and building Pool with explicit host IP
+      const u = new URL(process.env.DATABASE_URL.replace('postgresql://','postgres://'));
+      const host = u.hostname;
+      let v4 = null;
+      try { const rr = await dns.promises.lookup(host, { family: 4 }); v4 = rr && rr.address; } catch (e) { console.warn('[db] IPv4 lookup failed, falling back to hostname', e && e.message ? e.message : e); }
+      const poolOpts = v4 ? {
+        host: v4,
+        port: Number(u.port || 5432),
+        user: decodeURIComponent(u.username || ''),
+        password: decodeURIComponent(u.password || ''),
+        database: (u.pathname || '').replace(/^\//,''),
+        // pass original hostname for TLS SNI while forcing IPv4 address for socket connect
+        ssl: { rejectUnauthorized: false, servername: host },
+      } : { connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } };
+      dbPool = new Pool(poolOpts);
+      // simple probe
+      const probe = await dbPool.query('select 1 as x');
+      if (probe && probe.rows && probe.rows[0] && probe.rows[0].x === 1) {
+        console.log('[db] Connected pool (ipv4', v4 ? 'forced' : 'default', ')');
+      }
+    } catch (e) { console.error('[db] init error', e && e.message ? e.message : e); }
+  })();
 }
 
 async function dbQuery(text, params) {
