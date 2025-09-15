@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Call Reports</title>
+  <link rel="stylesheet" href="/reports.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="left">
+      <a class="brand" href="/">Twilio Softphone</a>
+      <span class="sep">/</span>
+      <span>Call Reports</span>
+    </div>
+    <div class="right">
+      <a class="link" href="/admin.html">Admin</a>
+    </div>
+  </header>
+  <main class="layout">
+    <section class="panel">
+      <div class="filters">
+        <label>Start <input type="date" id="start" /></label>
+        <label>End <input type="date" id="end" /></label>
+        <label>Direction
+          <select id="dir">
+            <option value="">All</option>
+            <option value="inbound">Inbound</option>
+            <option value="outbound">Outbound</option>
+          </select>
+        </label>
+        <label>Status
+          <select id="status">
+            <option value="">All</option>
+            <option value="answered">Answered</option>
+            <option value="completed">Completed</option>
+            <option value="no-answer">Missed</option>
+            <option value="busy">Busy</option>
+            <option value="failed">Failed</option>
+          </select>
+        </label>
+        <label>Search <input type="text" id="q" placeholder="from/to contains…" /></label>
+        <button id="refresh">Refresh</button>
+        <button id="export">Export CSV</button>
+      </div>
+      <div id="summary" class="summary"></div>
+      <table id="table">
+        <thead>
+          <tr>
+            <th>date</th>
+            <th>time</th>
+            <th>from</th>
+            <th>to</th>
+            <th>type</th>
+            <th>status</th>
+            <th>agent</th>
+            <th>answeredBy</th>
+            <th>durationSec</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+  </main>
+  <script src="/reports.js"></script>
+</body>
+</html>

@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Users</title>
+  <link rel="stylesheet" href="/admin.css" />
+</head>
+<body>
+  <header class="topbar">
+    <h1>Users</h1>
+    <div class="host"><a href="/admin">Back to Settings</a></div>
+  </header>
+  <main class="layout">
+    <section class="panel">
+      <h2>Add User</h2>
+      <div class="controls">
+        <input id="u-name" placeholder="username" />
+        <input id="u-pass" placeholder="password" />
+        <label><input type="checkbox" id="u-admin" /> Admin</label>
+        <button id="u-create">Create</button>
+        <span id="status" class="status"></span>
+      </div>
+    </section>
+    <section class="panel">
+      <h2>All Users</h2>
+      <table id="u-table"><thead><tr><th>User</th><th>Admin</th><th>Actions</th></tr></thead><tbody></tbody></table>
+    </section>
+  </main>
+  <script src="/admin-users.js"></script>
+</body>
+</html>
+

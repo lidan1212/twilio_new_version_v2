@@ -15,6 +15,8 @@ const VoiceGrant = AccessToken.VoiceGrant;
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
+const crypto = require('crypto');
+const { Pool } = require('pg');
 
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 
@@ -75,6 +77,124 @@ function saveStore(j) {
   } catch (e) { console.warn('[store] save error', e); }
 }
 const store = loadStore();
+
+// --- Database (Supabase/Postgres) ---
+let dbPool = null;
+if (process.env.DATABASE_URL) {
+  try {
+    dbPool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } });
+    console.log('[db] Connected pool');
+  } catch (e) { console.error('[db] init error', e); }
+}
+
+async function dbQuery(text, params) {
+  if (!dbPool) return null;
+  const client = await dbPool.connect();
+  try { return await client.query(text, params); } finally { client.release(); }
+}
+
+// --- DB-backed Users (agents) ---
+async function dbAgentGet(username) {
+  if (!dbPool) return null;
+  const r = await dbQuery(`select username, display_name, is_admin, disabled, password_hash, password_salt, password_iter from public.agents where username=$1`, [username]);
+  return r && r.rows && r.rows[0] ? r.rows[0] : null;
+}
+async function dbAgentList() {
+  if (!dbPool) return [];
+  const r = await dbQuery(`select username, is_admin, disabled from public.agents order by username asc`, []);
+  return r && r.rows ? r.rows : [];
+}
+async function dbAgentCreate(username, password, isAdmin) {
+  if (!dbPool) return false;
+  const cred = hashPassword(password);
+  await dbQuery(`insert into public.agents (username, is_admin, disabled, password_hash, password_salt, password_iter) values ($1,$2,false,$3,$4,$5)`, [username, !!isAdmin, cred.hash, cred.salt, cred.iter]);
+  return true;
+}
+async function dbAgentDelete(username) {
+  if (!dbPool) return false;
+  await dbQuery(`delete from public.agents where username=$1`, [username]);
+  return true;
+}
+async function dbAgentSetPassword(username, password) {
+  if (!dbPool) return false;
+  const cred = hashPassword(password);
+  await dbQuery(`update public.agents set password_hash=$2, password_salt=$3, password_iter=$4 where username=$1`, [username, cred.hash, cred.salt, cred.iter]);
+  return true;
+}
+
+async function seedAdminPasswordIfNeeded() {
+  if (!dbPool) return;
+  try {
+    const r = await dbQuery(`select username, password_hash from public.agents where username='admin'`, []);
+    const row = r && r.rows && r.rows[0];
+    const def = process.env.ADMIN_DEFAULT_PASSWORD;
+    if (row && !row.password_hash && def) {
+      await dbAgentSetPassword('admin', def);
+      console.log('[auth] Seeded admin password from ADMIN_DEFAULT_PASSWORD');
+    }
+  } catch (e) { console.warn('[auth] seed admin password error', e && e.message ? e.message : e); }
+}
+if (dbPool) { seedAdminPasswordIfNeeded(); }
+
+async function upsertCallRow(row) {
+  if (!dbPool) return;
+  if (!row.callSid) return; // require key
+  try {
+    // Try UPDATE first
+    const up = await dbQuery(`
+      update public.calls set
+        timestamp = coalesce($2, timestamp),
+        direction = coalesce($3, direction),
+        status = coalesce($4, status),
+        from_number = coalesce($5, from_number),
+        to_number = coalesce($6, to_number),
+        duration_sec = coalesce($7, duration_sec),
+        agent = coalesce($8, agent),
+        answered_by = coalesce($9, answered_by),
+        recording_sid = coalesce($10, recording_sid),
+        recording_url = coalesce($11, recording_url),
+        meta = coalesce($12, meta),
+        updated_at = now()
+      where call_sid = $1
+    `, [
+      row.callSid,
+      row.timestamp || null,
+      row.direction || null,
+      row.status || null,
+      row.from || null,
+      row.to || null,
+      typeof row.durationSec === 'number' ? row.durationSec : null,
+      row.agent || null,
+      row.answeredBy || null,
+      row.recordingSid || null,
+      row.recordingUrl || null,
+      row.meta ? JSON.stringify(row.meta) : null,
+    ]);
+    if (up && up.rowCount > 0) return;
+    // If no existing row and we don't know direction, skip insert for now
+    if (!row.direction) return;
+    await dbQuery(`
+      insert into public.calls
+        (timestamp, direction, status, from_number, to_number, duration_sec, agent, answered_by, call_sid, recording_sid, recording_url, meta)
+      values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+    `, [
+      row.timestamp || new Date(),
+      row.direction,
+      row.status || null,
+      row.from || null,
+      row.to || null,
+      typeof row.durationSec === 'number' ? row.durationSec : null,
+      row.agent || null,
+      row.answeredBy || null,
+      row.callSid,
+      row.recordingSid || null,
+      row.recordingUrl || null,
+      row.meta ? JSON.stringify(row.meta) : null,
+    ]);
+  } catch (e) {
+    console.warn('[db] upsertCallRow error', e && e.message ? e.message : e);
+  }
+}
 
 // --- Ops Logs (admin actions) ---
 const LOGS_MAX = 1000;
@@ -194,15 +314,77 @@ app.use(express.static('public')); // Serve static files from 'public' folder
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
 
-// Serve admin assets
-app.get('/admin', (req,res)=> res.sendFile(path.join(__dirname,'admin.html')));
-app.get('/admin.html', (req,res)=> res.sendFile(path.join(__dirname,'admin.html')));
+// --- Simple Users + Sessions ---
+const USERS_FILE = path.join(DATA_DIR, 'users.json');
+function hashPassword(pw){
+  const salt = crypto.randomBytes(16).toString('hex');
+  const iter = 120000;
+  const hash = crypto.pbkdf2Sync(String(pw), salt, iter, 32, 'sha256').toString('hex');
+  return { salt, iter, algo: 'sha256', hash };
+}
+function verifyPassword(pw, cred){
+  if (!cred) return false;
+  const iter = cred.iter || 120000; const alg = cred.algo || 'sha256';
+  const h = crypto.pbkdf2Sync(String(pw), String(cred.salt||''), iter, 32, alg).toString('hex');
+  try { return crypto.timingSafeEqual(Buffer.from(h,'hex'), Buffer.from(String(cred.hash||''),'hex')); } catch { return false; }
+}
+function loadUsers(){
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (!fs.existsSync(USERS_FILE)) {
+      const pwd = process.env.ADMIN_DEFAULT_PASSWORD || 'admin';
+      const seed = [{ username: 'admin', isAdmin: true, password: hashPassword(pwd) }];
+      fs.writeFileSync(USERS_FILE, JSON.stringify(seed, null, 2));
+      console.log(`[auth] Created default admin: admin / ${pwd}`);
+    }
+    return JSON.parse(fs.readFileSync(USERS_FILE, 'utf8'));
+  } catch (e) { console.error('[auth] loadUsers error', e); return []; }
+}
+function saveUsers(list){ try { fs.writeFileSync(USERS_FILE, JSON.stringify(list, null, 2)); } catch (e) { console.error('[auth] saveUsers error', e); } }
+function parseCookies(h){ const out={}; if(!h) return out; String(h).split(';').forEach(p=>{ const i=p.indexOf('='); if(i>0){ out[p.slice(0,i).trim()]=decodeURIComponent(p.slice(i+1).trim()); } }); return out; }
+const sessions = new Map(); // sid -> { username, isAdmin, createdAt }
+function setSession(res, user){ const sid=crypto.randomBytes(24).toString('hex'); sessions.set(sid, { username:user.username, isAdmin:!!user.isAdmin, createdAt:Date.now() }); res.setHeader('Set-Cookie', `sid=${sid}; HttpOnly; SameSite=Lax; Path=/`); }
+function clearSession(req,res){ try{ const sid=parseCookies(req.headers.cookie||'').sid; if(sid) sessions.delete(sid);}catch{} res.setHeader('Set-Cookie', 'sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'); }
+function authAttach(req,res,next){ try{ const sid=parseCookies(req.headers.cookie||'').sid; const s=sid&&sessions.get(sid); if(s) req.user={ username:s.username, isAdmin:!!s.isAdmin }; }catch{} next(); }
+app.use(authAttach);
+function requireAuth(req,res,next){ if(!req.user) return res.status(401).json({ error:'unauthorized' }); next(); }
+function requireAdmin(req,res,next){ if(!req.user||!req.user.isAdmin) return res.status(403).json({ error:'forbidden' }); next(); }
+
+// Auth routes
+app.post('/auth/login', async (req,res)=>{ try{ const {username,password}=req.body||{}; if(dbPool){ const u=await dbAgentGet(username); if(!u||u.disabled) return res.status(401).json({ error:'Invalid credentials' }); if(!u.password_hash && process.env.ADMIN_DEFAULT_PASSWORD && password===process.env.ADMIN_DEFAULT_PASSWORD){ await dbAgentSetPassword(username,password); u.password_hash='set'; }
+  const ok = verifyPassword(password, { hash: u.password_hash, salt: u.password_salt, iter: u.password_iter }); if(!ok) return res.status(401).json({ error:'Invalid credentials' }); setSession(res,{ username:u.username, isAdmin:!!u.is_admin }); return res.json({ ok:true, user:{ username:u.username, isAdmin:!!u.is_admin } }); }
+  const users=loadUsers(); const u=users.find(x=>x.username===username); if(!u||!verifyPassword(password,u.password)) return res.status(401).json({ error:'Invalid credentials' }); setSession(res,u); res.json({ ok:true, user:{ username:u.username, isAdmin:!!u.isAdmin } }); }catch(e){ res.status(500).json({ error:String(e&&e.message||e) }); } });
+app.post('/auth/logout', (req,res)=>{ clearSession(req,res); res.json({ ok:true }); });
+app.get('/auth/me', (req,res)=>{ if(!req.user) return res.status(401).json({ error:'unauthorized' }); res.json({ user:req.user }); });
+
+// Users admin APIs
+app.get('/api/users', requireAdmin, async (req,res)=>{ if(dbPool){ const list=await dbAgentList(); return res.json({ users: list.map(u=>({ username:u.username, isAdmin:!!u.is_admin, disabled:!!u.disabled })) }); } res.json({ users: loadUsers().map(u=>({ username:u.username, isAdmin:!!u.isAdmin })) }); });
+app.post('/api/users', requireAdmin, async (req,res)=>{ const {username,password,isAdmin}=req.body||{}; if(!username||!password) return res.status(400).json({ error:'username and password required' }); try{ if(dbPool){ const exist=await dbAgentGet(username); if(exist) return res.status(400).json({ error:'User exists' }); await dbAgentCreate(username,password,!!isAdmin); return res.json({ ok:true }); } const users=loadUsers(); if(users.find(u=>u.username===username)) return res.status(400).json({ error:'User exists' }); users.push({ username, isAdmin:!!isAdmin, password: hashPassword(password) }); saveUsers(users); res.json({ ok:true }); }catch(e){ res.status(500).json({ error:String(e&&e.message||e) }); } });
+app.delete('/api/users/:username', requireAdmin, async (req,res)=>{ const uname=req.params.username; try{ if(dbPool){ await dbAgentDelete(uname); return res.json({ ok:true }); } let users=loadUsers(); if(!users.find(u=>u.username===uname)) return res.status(404).json({ error:'Not found' }); users=users.filter(u=>u.username!==uname); saveUsers(users); res.json({ ok:true }); }catch(e){ res.status(500).json({ error:String(e&&e.message||e) }); } });
+app.post('/api/users/:username/password', requireAdmin, async (req,res)=>{ const uname=req.params.username; const {password}=req.body||{}; if(!password) return res.status(400).json({ error:'password required' }); try{ if(dbPool){ await dbAgentSetPassword(uname,password); return res.json({ ok:true }); } const users=loadUsers(); const u=users.find(x=>x.username===uname); if(!u) return res.status(404).json({ error:'Not found' }); u.password = hashPassword(password); saveUsers(users); res.json({ ok:true }); }catch(e){ res.status(500).json({ error:String(e&&e.message||e) }); } });
+
+// Admin settings hub and assets
+app.get('/admin', requireAdmin, (req,res)=> res.sendFile(path.join(__dirname,'public','settings.html')));
+// Twilio integration page (existing)
+app.get('/admin/twilio', requireAdmin, (req,res)=> res.sendFile(path.join(__dirname,'admin.html')));
+app.get('/admin.html', requireAdmin, (req,res)=> res.sendFile(path.join(__dirname,'admin.html')));
 app.get('/admin.css', (req,res)=> res.sendFile(path.join(__dirname,'admin.css')));
 app.get('/admin.js', (req,res)=> res.sendFile(path.join(__dirname,'admin.js')));
+// Users management static
+app.get('/admin/users', requireAdmin, (req,res)=> res.sendFile(path.join(__dirname,'public','admin-users.html')));
+app.get('/admin-users.js', (req,res)=> res.sendFile(path.join(__dirname,'public','admin-users.js')));
+// Login static
+app.get('/login', (req,res)=> res.sendFile(path.join(__dirname,'public','login.html')));
+app.get('/login.html', (req,res)=> res.sendFile(path.join(__dirname,'public','login.html')));
 // Logs viewer assets
 app.get('/logs', (req,res)=> res.sendFile(path.join(__dirname,'logs.html')));
 app.get('/logs.css', (req,res)=> res.sendFile(path.join(__dirname,'logs.css')));
 app.get('/logs.js', (req,res)=> res.sendFile(path.join(__dirname,'logs.js')));
+
+// Require auth for app shell and reports
+app.get('/', (req,res)=>{ if(!req.user) return res.redirect('/login.html'); res.sendFile(path.join(__dirname,'public','index.html')); });
+app.get('/index.html', (req,res)=>{ if(!req.user) return res.redirect('/login.html'); res.sendFile(path.join(__dirname,'public','index.html')); });
+app.get('/reports.html', (req,res)=>{ if(!req.user) return res.redirect('/login.html'); res.sendFile(path.join(__dirname,'public','reports.html')); });
 
 // Env visibility endpoint (does not leak secrets; shows presence and lengths only)
 app.get('/debug/env', (req, res) => {
@@ -226,7 +408,9 @@ app.get('/debug/env', (req, res) => {
 // Endpoint to generate a Twilio Access Token for the client
 app.get('/token', async (req, res) => {
   try {
-    const identity = 'browser_phone_user'; // A unique identity for the client
+    // Agent identity support: use ?agent= query, fallback to env or default
+    const identityRaw = (req.query && req.query.agent) || '';
+    const identity = String(identityRaw || 'browser_phone_user');
 
     const required = [
       'TWILIO_ACCOUNT_SID',
@@ -321,6 +505,8 @@ async function handleVoice(req, res) {
       const ev = addEvent(callerNumber, { type: 'call', direction: 'inbound', status: 'ringing', from: callerNumber, to: normalizeNumber(req.body.To || req.body.Called || '') });
       parentSidIndex.set(parentCallSid, { number: callerNumber, event: ev });
       emitConversations();
+      // DB: seed inbound row (will be updated on status callbacks)
+      upsertCallRow({ callSid: parentCallSid, direction: 'inbound', status: 'ringing', from: ev.from, to: ev.to, timestamp: new Date() });
     }
     // Emit socket signal for inbound ringing (for flyout queue)
     try {
@@ -353,6 +539,7 @@ async function handleVoice(req, res) {
     return res.send(response.toString());
   }
 
+  const agentParam = (req.body && req.body.Agent) ? String(req.body.Agent) : null;
   if (to) {
     const isNumber = /^\+?[\d\s().-]+$/.test(to);
     if (isNumber) {
@@ -363,8 +550,10 @@ async function handleVoice(req, res) {
         callTargetBySid.set(parentCallSid, dest);
       }
       // Create visible thread event immediately
-      const ev = addEvent(dest, { type: 'call', direction: 'outbound', status: 'initiated', from: callerIdForOutbound ? normalizeNumber(callerIdForOutbound) : normalizeNumber(process.env.TWILIO_PHONE_NUMBER), to: dest });
+      const ev = addEvent(dest, { type: 'call', direction: 'outbound', status: 'initiated', from: callerIdForOutbound ? normalizeNumber(callerIdForOutbound) : normalizeNumber(process.env.TWILIO_PHONE_NUMBER), to: dest, agent: agentParam || identityMatch || null });
       if (parentCallSid) parentSidIndex.set(parentCallSid, { number: dest, event: ev });
+      // DB: seed outbound row as soon as TwiML is requested
+      try { if (parentCallSid) upsertCallRow({ callSid: parentCallSid, direction: 'outbound', status: 'initiated', from: ev.from, to: ev.to, agent: ev.agent, timestamp: new Date() }); } catch (e) { console.warn('[db] outbound seed error', e && e.message ? e.message : e); }
       emitConversations();
       // Legacy sidebar log
       const logEntry = { type: 'Outbound', to, time: new Date().toLocaleTimeString() };
@@ -374,7 +563,9 @@ async function handleVoice(req, res) {
       // Dial a client identity (callbacks already attached at <Dial>)
       dial.client({}, to);
       // Create visible event for client identity
-      addEvent(`client:${to}`, { type: 'call', direction: 'outbound', status: 'initiated', from: 'client:browser_phone_user', to: `client:${to}` });
+      addEvent(`client:${to}`, { type: 'call', direction: 'outbound', status: 'initiated', from: from || 'client:browser_phone_user', to: `client:${to}`, agent: agentParam || identityMatch || null });
+      // DB: seed client->client call row if we have a parent sid
+      try { if (parentCallSid) upsertCallRow({ callSid: parentCallSid, direction: 'outbound', status: 'initiated', from: from || null, to: `client:${to}`, agent: agentParam || identityMatch || null, timestamp: new Date() }); } catch (e) { console.warn('[db] outbound-client seed error', e && e.message ? e.message : e); }
       emitConversations();
       const logEntry = { type: 'Outbound', to: `client:${to}`, time: new Date().toLocaleTimeString() };
       callLog.unshift(logEntry);
@@ -433,6 +624,24 @@ function handleCallStatus(req, res) {
       entry.event.status = status;
       if (durationSec !== undefined) entry.event.durationSec = durationSec;
       emitConversations();
+
+      // DB upsert for this call (prefer childSid when present)
+      const sidForDb = childSid || parentSid;
+      try {
+        if (sidForDb) {
+          upsertCallRow({
+            callSid: sidForDb,
+            timestamp: new Date(),
+            direction: (entry.event && entry.event.direction) || null,
+            status,
+            from: entry.event && entry.event.from || null,
+            to: entry.event && entry.event.to || null,
+            durationSec,
+            agent: entry.event && entry.event.agent || null,
+            answeredBy: entry.event && entry.event.answeredBy || null,
+          });
+        }
+      } catch (e) { console.warn('[db] call-status upsert error', e && e.message ? e.message : e); }
 
       // Recents plumbing
       try {
@@ -538,6 +747,21 @@ function handleRecordingStatus(req, res) {
             ev.recordingUrl = recordingUrl;
             if (durationSec !== undefined) ev.durationSec = durationSec;
             emitConversations();
+            // DB upsert even if we didn't have entry earlier
+            try {
+              const dir = (c && typeof c.direction === 'string' && c.direction.toLowerCase().includes('inbound')) ? 'inbound' : 'outbound';
+              const sidForDb = (c && c.parentCallSid) ? c.parentCallSid : callSid;
+              upsertCallRow({
+                callSid: sidForDb,
+                direction: dir,
+                status: (recStatus || 'completed'),
+                from: c && c.from ? normalizeNumber(c.from) : ev.from || null,
+                to: c && c.to ? normalizeNumber(c.to) : ev.to || null,
+                durationSec,
+                recordingSid,
+                recordingUrl,
+              });
+            } catch (e) { console.warn('[db] recording-status fetch-fallback upsert error', e && e.message ? e.message : e); }
           }
         }).catch((e) => console.warn('[recording-status] fetch call fallback failed', e && e.message ? e.message : e));
       }
@@ -547,6 +771,10 @@ function handleRecordingStatus(req, res) {
       if (durationSec !== undefined) entry.event.durationSec = durationSec;
       if (recStatus === 'completed') entry.event.status = 'completed';
       emitConversations();
+      // DB update
+      try {
+        upsertCallRow({ callSid, recordingSid, recordingUrl, durationSec, status: recStatus || 'completed' });
+      } catch (e) { console.warn('[db] recording-status error', e && e.message ? e.message : e); }
     }
   } catch (e) {
     console.warn('[recording-status] error', e);
@@ -587,6 +815,29 @@ app.get('/recordings/:sid', (req, res) => {
   }
 });
 
+// Agent answered hook: client reports who answered an inbound call by CallSid
+app.post('/calls/answered', (req, res) => {
+  try {
+    const callSid = req.body && req.body.callSid;
+    const agent = req.body && (req.body.agent || req.body.identity);
+    if (!callSid || !agent) return res.status(400).json({ error: 'Missing callSid or agent' });
+    let entry = callSidIndex.get(callSid) || parentSidIndex.get(callSid);
+    if (entry && entry.event) {
+      entry.event.answeredBy = String(agent);
+      emitConversations();
+      try { upsertCallRow({ callSid, answeredBy: String(agent) }); } catch {}
+      return res.json({ ok: true });
+    }
+    // Best-effort: if not found yet, store a placeholder mapping to apply later via recording/status
+    callSidIndex.set(callSid, { number: null, event: { answeredBy: String(agent) } });
+    try { upsertCallRow({ callSid, answeredBy: String(agent) }); } catch {}
+    return res.json({ ok: true, deferred: true });
+  } catch (e) {
+    console.error('[calls/answered] error', e);
+    return res.status(500).json({ error: e && e.message ? e.message : String(e) });
+  }
+});
+
 // Conversations API
 app.get('/conversations', (req, res) => {
   res.json({ conversations: summarizeConversations() });
@@ -602,8 +853,89 @@ app.get('/recents', (req, res) => {
   res.json({ recents });
 });
 
+// Call Reports API: returns flattened list of call events with optional filters
+// Query params:
+// - start: ISO date or YYYY-MM-DD (inclusive)
+// - end: ISO date or YYYY-MM-DD (inclusive)
+// - dir: inbound|outbound (optional)
+// - status: e.g., answered|completed|no-answer|busy|failed (optional; case-insensitive)
+// - q: search string found in from/to (optional)
+app.get('/reports/calls', requireAuth, async (req, res) => {
+  try {
+    res.set('Cache-Control','no-store');
+    const startQ = req.query.start ? new Date(String(req.query.start)) : null;
+    const endQ = req.query.end ? new Date(String(req.query.end)) : null;
+    const dirQ = req.query.dir ? String(req.query.dir).toLowerCase() : '';
+    const statusQ = req.query.status ? String(req.query.status).toLowerCase() : '';
+    const q = req.query.q ? String(req.query.q).toLowerCase() : '';
+
+    if (dbPool) {
+      const where = [];
+      const vals = [];
+      if (startQ) { vals.push(startQ.toISOString()); where.push(`timestamp >= $${vals.length}`); }
+      if (endQ) { vals.push(endQ.toISOString()); where.push(`timestamp <= $${vals.length}`); }
+      if (dirQ) { vals.push(dirQ); where.push(`lower(direction) = $${vals.length}`); }
+      if (statusQ) { vals.push(statusQ); where.push(`lower(status) = $${vals.length}`); }
+      if (q) { vals.push(`%${q}%`); where.push(`(lower(from_number) like $${vals.length} or lower(to_number) like $${vals.length})`); }
+      const sql = `select 
+                     timestamp,
+                     to_char(timestamp at time zone 'UTC','YYYY-MM-DD') as date,
+                     to_char(timestamp at time zone 'UTC','HH24:MI:SS') as time,
+                     from_number as from,
+                     to_number as to,
+                     direction as type,
+                     status,
+                     agent,
+                     answered_by as "answeredBy",
+                     duration_sec as "durationSec",
+                     call_sid as "callSid"
+                   from public.calls ${where.length? 'where '+where.join(' and '): ''}
+                   order by timestamp desc
+                   limit 1000`;
+      const r = await dbQuery(sql, vals);
+      return res.json({ rows: r && r.rows ? r.rows : [] });
+    }
+
+    // Fallback to in-memory when DB not configured
+    const rows = [];
+    for (const conv of conversations.values()) {
+      for (const ev of (conv.events || [])) {
+        if (ev && ev.type === 'call') {
+          const ts = ev.timestamp ? new Date(ev.timestamp) : null;
+          if (startQ && ts && ts < startQ) continue;
+          if (endQ && ts && ts > endQ) continue;
+          if (dirQ && String(ev.direction || '').toLowerCase() !== dirQ) continue;
+          const st = String(ev.status || '').toLowerCase();
+          if (statusQ && st !== statusQ) continue;
+          const from = ev.from || '';
+          const to = ev.to || '';
+          if (q && !String(from).toLowerCase().includes(q) && !String(to).toLowerCase().includes(q)) continue;
+          rows.push({
+            timestamp: ev.timestamp || null,
+            date: ts ? ts.toISOString().slice(0, 10) : null,
+            time: ts ? ts.toISOString().slice(11, 19) : null,
+            from,
+            to,
+            type: ev.direction || null,
+            status: ev.status || null,
+            agent: ev.agent || null,
+            answeredBy: ev.answeredBy || null,
+            durationSec: typeof ev.durationSec === 'number' ? ev.durationSec : null,
+            callSid: ev.callSid || null,
+          });
+        }
+      }
+    }
+    rows.sort((a,b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
+    res.json({ rows });
+  } catch (e) {
+    console.error('[reports/calls] error', e);
+    res.status(500).json({ error: e && e.message ? e.message : String(e) });
+  }
+});
+
 // Admin API: list phone numbers
-app.get('/api/numbers', async (req,res) => {
+app.get('/api/numbers', requireAdmin, async (req,res) => {
   try {
     if (!restClient) return res.status(500).json({ error: 'Twilio REST not initialized' });
     // Fetch all numbers via paging
@@ -643,7 +975,7 @@ app.get('/api/numbers', async (req,res) => {
 });
 
 // Admin API: configure selected numbers with this app's webhooks
-app.post('/api/numbers/configure', async (req,res) => {
+app.post('/api/numbers/configure', requireAdmin, async (req,res) => {
   try {
     if (!restClient) return res.status(500).json({ error: 'Twilio REST not initialized' });
     const { sids, items } = req.body || {};
@@ -727,7 +1059,7 @@ app.get('/api/admin/config', (req,res) => {
 });
 
 // Admin API
-app.get('/admin/numbers/available', async (req, res) => {
+app.get('/admin/numbers/available', requireAdmin, async (req, res) => {
   if (!restClient) {
     return res.status(500).json({ error: 'Twilio REST client not initialized.' });
   }
@@ -740,12 +1072,12 @@ app.get('/admin/numbers/available', async (req, res) => {
   }
 });
 
-app.get('/admin/numbers/selected', async (req, res) => {
+app.get('/admin/numbers/selected', requireAdmin, async (req, res) => {
   const config = await readConfig();
   res.json(config.selectedNumbers || []);
 });
 
-app.post('/admin/numbers/selected', async (req, res) => {
+app.post('/admin/numbers/selected', requireAdmin, async (req, res) => {
   const { numbers } = req.body;
   if (!Array.isArray(numbers)) {
     return res.status(400).json({ error: '`numbers` must be an array of strings.' });
@@ -852,7 +1184,7 @@ app.get('/vendor/twilio-voice.js', (req, res) => {
   });
 });
 
-const PORT = 3000;
+const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 server.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });
