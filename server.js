@@ -187,9 +187,18 @@ async function dbAgentSetPassword(username, password) {
 async function seedAdminPasswordIfNeeded() {
   try {
     const def = process.env.ADMIN_DEFAULT_PASSWORD;
+    if (!def) return;
     if (supa) {
+      // Ensure admin row exists; if missing, create it and set password
       const { data, error } = await supa.from('agents').select('username,password_hash').eq('username','admin').maybeSingle();
-      if (!error && data && !data.password_hash && def) {
+      if (error && error.code !== 'PGRST116') { console.warn('[auth] seed admin select error', error.message||error); return; }
+      if (!data) {
+        // create admin
+        await dbAgentCreate('admin', def, true);
+        console.log('[auth] Created admin user (supa)');
+        return;
+      }
+      if (!data.password_hash) {
         await dbAgentSetPassword('admin', def);
         console.log('[auth] Seeded admin password from ADMIN_DEFAULT_PASSWORD (supa)');
       }
@@ -198,7 +207,10 @@ async function seedAdminPasswordIfNeeded() {
     if (dbPool) {
       const r = await dbQuery(`select username, password_hash from public.agents where username='admin'`, []);
       const row = r && r.rows && r.rows[0];
-      if (row && !row.password_hash && def) {
+      if (!row) {
+        await dbAgentCreate('admin', def, true);
+        console.log('[auth] Created admin user');
+      } else if (!row.password_hash) {
         await dbAgentSetPassword('admin', def);
         console.log('[auth] Seeded admin password from ADMIN_DEFAULT_PASSWORD');
       }
@@ -486,6 +498,18 @@ app.get('/debug/db', async (req, res) => {
   } catch (e) {
     return res.status(500).json({ ok:false, error: e && e.message ? e.message : String(e) });
   }
+});
+
+// One-time admin bootstrap endpoint: requires token=ADMIN_DEFAULT_PASSWORD
+app.post('/debug/seed-admin', async (req, res) => {
+  try {
+    const def = process.env.ADMIN_DEFAULT_PASSWORD || '';
+    const tok = (req.body && req.body.token) || (req.query && req.query.token) || '';
+    if (!def) return res.status(400).json({ ok:false, error:'ADMIN_DEFAULT_PASSWORD not set' });
+    if (tok !== def) return res.status(403).json({ ok:false, error:'forbidden' });
+    await seedAdminPasswordIfNeeded();
+    return res.json({ ok:true });
+  } catch (e) { return res.status(500).json({ ok:false, error: e && e.message ? e.message : String(e) }); }
 });
 
 // Endpoint to generate a Twilio Access Token for the client
