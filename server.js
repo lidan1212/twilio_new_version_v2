@@ -53,6 +53,7 @@ const parentSidIndex = new Map(); // parent CallSid -> { number, event }
 
 // Recording config (default ON). Set RECORD_ALL_CALLS=false to disable.
 const RECORD_ALL_CALLS = String(process.env.RECORD_ALL_CALLS || 'true').toLowerCase() !== 'false';
+const DEFAULT_AGENT_IDENTITY = process.env.DEFAULT_AGENT_IDENTITY || 'admin';
 
 // Simple persistent store for selected/app numbers
 const DATA_DIR = path.join(__dirname, 'data');
@@ -220,63 +221,42 @@ async function seedAdminPasswordIfNeeded() {
 if (dbPool || supa) { seedAdminPasswordIfNeeded(); }
 
 async function upsertCallRow(row) {
-  if (!dbPool) return;
-  if (!row.callSid) return; // require key
-  try {
-    // Try UPDATE first
-    const up = await dbQuery(`
-      update public.calls set
-        timestamp = coalesce($2, timestamp),
-        direction = coalesce($3, direction),
-        status = coalesce($4, status),
-        from_number = coalesce($5, from_number),
-        to_number = coalesce($6, to_number),
-        duration_sec = coalesce($7, duration_sec),
-        agent = coalesce($8, agent),
-        answered_by = coalesce($9, answered_by),
-        recording_sid = coalesce($10, recording_sid),
-        recording_url = coalesce($11, recording_url),
-        meta = coalesce($12, meta),
-        updated_at = now()
-      where call_sid = $1
-    `, [
-      row.callSid,
-      row.timestamp || null,
-      row.direction || null,
-      row.status || null,
-      row.from || null,
-      row.to || null,
-      typeof row.durationSec === 'number' ? row.durationSec : null,
-      row.agent || null,
-      row.answeredBy || null,
-      row.recordingSid || null,
-      row.recordingUrl || null,
-      row.meta ? JSON.stringify(row.meta) : null,
-    ]);
-    if (up && up.rowCount > 0) return;
-    // If no existing row and we don't know direction, skip insert for now
-    if (!row.direction) return;
-    await dbQuery(`
-      insert into public.calls
-        (timestamp, direction, status, from_number, to_number, duration_sec, agent, answered_by, call_sid, recording_sid, recording_url, meta)
-      values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-    `, [
-      row.timestamp || new Date(),
-      row.direction,
-      row.status || null,
-      row.from || null,
-      row.to || null,
-      typeof row.durationSec === 'number' ? row.durationSec : null,
-      row.agent || null,
-      row.answeredBy || null,
-      row.callSid,
-      row.recordingSid || null,
-      row.recordingUrl || null,
-      row.meta ? JSON.stringify(row.meta) : null,
-    ]);
-  } catch (e) {
-    console.warn('[db] upsertCallRow error', e && e.message ? e.message : e);
+  if (!row.callSid) return;
+  // Prefer Supabase
+  if (supa) {
+    const toCols = (r) => ({
+      timestamp: r.timestamp || new Date(),
+      direction: r.direction || null,
+      status: r.status || null,
+      from_number: r.from || null,
+      to_number: r.to || null,
+      duration_sec: typeof r.durationSec === 'number' ? r.durationSec : null,
+      agent: r.agent || null,
+      answered_by: r.answeredBy || null,
+      call_sid: r.callSid,
+      recording_sid: r.recordingSid || null,
+      recording_url: r.recordingUrl || null,
+      meta: r.meta || null,
+    });
+    try {
+      const body = toCols(row);
+      Object.keys(body).forEach(k => (body[k] === null) && delete body[k]);
+      let { data, error } = await supa.from('calls').update(body).eq('call_sid', row.callSid).select('call_sid');
+      if (!error && data && data.length) return;
+      if (!row.direction) return; // don't insert without required col
+      ({ data, error } = await supa.from('calls').upsert(toCols(row), { onConflict: 'call_sid' }).select('call_sid'));
+      if (error) console.warn('[db] upsertCallRow supa error', error.message || error);
+    } catch (e) { console.warn('[db] upsertCallRow supa exception', e && e.message ? e.message : e); }
+    return;
   }
+  // Fallback to PG pool
+  if (!dbPool) return;
+  try {
+    const up = await dbQuery(`update public.calls set timestamp=coalesce($2,timestamp), direction=coalesce($3,direction), status=coalesce($4,status), from_number=coalesce($5,from_number), to_number=coalesce($6,to_number), duration_sec=coalesce($7,duration_sec), agent=coalesce($8,agent), answered_by=coalesce($9,answered_by), recording_sid=coalesce($10,recording_sid), recording_url=coalesce($11,recording_url), meta=coalesce($12,meta), updated_at=now() where call_sid=$1`, [row.callSid, row.timestamp||null, row.direction||null, row.status||null, row.from||null, row.to||null, typeof row.durationSec==='number'?row.durationSec:null, row.agent||null, row.answeredBy||null, row.recordingSid||null, row.recordingUrl||null, row.meta?JSON.stringify(row.meta):null]);
+    if (up && up.rowCount > 0) return;
+    if (!row.direction) return;
+    await dbQuery(`insert into public.calls (timestamp,direction,status,from_number,to_number,duration_sec,agent,answered_by,call_sid,recording_sid,recording_url,meta) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, [row.timestamp||new Date(), row.direction, row.status||null, row.from||null, row.to||null, typeof row.durationSec==='number'?row.durationSec:null, row.agent||null, row.answeredBy||null, row.callSid, row.recordingSid||null, row.recordingUrl||null, row.meta?JSON.stringify(row.meta):null]);
+  } catch (e) { console.warn('[db] upsertCallRow pg error', e && e.message ? e.message : e); }
 }
 
 // --- Ops Logs (admin actions) ---
@@ -638,7 +618,7 @@ async function handleVoice(req, res) {
       inboundDialOpts.recordingStatusCallbackMethod = 'POST';
     }
     const inboundDial = response.dial(inboundDialOpts);
-    inboundDial.client({}, 'browser_phone_user');
+    inboundDial.client({}, DEFAULT_AGENT_IDENTITY);
     const logEntry = { type: 'Inbound', from: from, time: new Date().toLocaleTimeString() };
     callLog.unshift(logEntry);
     io.emit('update-log', callLog);
@@ -977,7 +957,8 @@ app.get('/reports/calls', requireAuth, async (req, res) => {
     const q = req.query.q ? String(req.query.q).toLowerCase() : '';
 
     if (supa) {
-      let qbuilder = supa.from('calls').select('timestamp, from_number:from_number, to_number:to_number, direction:type, status, agent, answered_by:answeredBy, duration_sec:durationSec, call_sid:callSid');
+      // alias syntax: alias:column
+      let qbuilder = supa.from('calls').select('timestamp, from:from_number, to:to_number, type:direction, status, agent, answeredBy:answered_by, durationSec:duration_sec, callSid:call_sid');
       if (startQ) qbuilder = qbuilder.gte('timestamp', startQ.toISOString());
       if (endQ) qbuilder = qbuilder.lte('timestamp', endQ.toISOString());
       if (dirQ) qbuilder = qbuilder.eq('direction', dirQ);
