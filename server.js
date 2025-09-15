@@ -80,6 +80,22 @@ function saveStore(j) {
 }
 const store = loadStore();
 
+// Supabase client (HTTPS) — preferred in production
+let supa = null;
+(async () => {
+  try {
+    const supaUrl = process.env.SUPABASE_URL;
+    const supaKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
+    if (supaUrl && supaKey) {
+      const { createClient } = await import('@supabase/supabase-js');
+      supa = createClient(supaUrl, supaKey, { auth: { persistSession: false } });
+      console.log('[db] Supabase client ready');
+    }
+  } catch (e) {
+    console.error('[db] supabase init error', e && e.message ? e.message : e);
+  }
+})();
+
 // --- Database (Supabase/Postgres) ---
 let dbPool = null;
 if (process.env.DATABASE_URL) {
@@ -88,8 +104,11 @@ if (process.env.DATABASE_URL) {
       // Force IPv4 by resolving the host and building Pool with explicit host IP
       const u = new URL(process.env.DATABASE_URL.replace('postgresql://','postgres://'));
       const host = u.hostname;
-      let v4 = null;
-      try { const rr = await dns.promises.lookup(host, { family: 4 }); v4 = rr && rr.address; } catch (e) { console.warn('[db] IPv4 lookup failed, falling back to hostname', e && e.message ? e.message : e); }
+      const hostOverride = process.env.PGHOSTADDR || null; // optional IPv4 override via env
+      let v4 = hostOverride || null;
+      if (!v4) {
+        try { const rr = await dns.promises.lookup(host, { family: 4 }); v4 = rr && rr.address; } catch (e) { console.warn('[db] IPv4 lookup failed, falling back to hostname', e && e.message ? e.message : e); }
+      }
       const forceLookup = (hostname, options, callback) => {
         try { return dns.lookup(hostname, { family: 4 }, callback); } catch (e) { return callback(e); }
       };
@@ -107,7 +126,7 @@ if (process.env.DATABASE_URL) {
       // simple probe
       const probe = await dbPool.query('select 1 as x');
       if (probe && probe.rows && probe.rows[0] && probe.rows[0].x === 1) {
-        console.log('[db] Connected pool (ipv4', v4 ? 'forced' : 'default', ')');
+        console.log('[db] Connected pool', v4 ? `(ipv4 ${v4})` : '(default hostname)');
       }
     } catch (e) { console.error('[db] init error', e && e.message ? e.message : e); }
   })();
@@ -121,46 +140,72 @@ async function dbQuery(text, params) {
 
 // --- DB-backed Users (agents) ---
 async function dbAgentGet(username) {
+  if (supa) {
+    const { data, error } = await supa.from('agents').select('username, display_name, is_admin, disabled, password_hash, password_salt, password_iter').eq('username', username).maybeSingle();
+    if (error && error.code !== 'PGRST116') console.warn('[db] agent get error', error.message||error);
+    return data || null;
+  }
   if (!dbPool) return null;
   const r = await dbQuery(`select username, display_name, is_admin, disabled, password_hash, password_salt, password_iter from public.agents where username=$1`, [username]);
   return r && r.rows && r.rows[0] ? r.rows[0] : null;
 }
 async function dbAgentList() {
+  if (supa) {
+    const { data, error } = await supa.from('agents').select('username,is_admin,disabled').order('username');
+    if (error) { console.warn('[db] agent list error', error.message||error); return []; }
+    return data || [];
+  }
   if (!dbPool) return [];
   const r = await dbQuery(`select username, is_admin, disabled from public.agents order by username asc`, []);
   return r && r.rows ? r.rows : [];
 }
 async function dbAgentCreate(username, password, isAdmin) {
-  if (!dbPool) return false;
   const cred = hashPassword(password);
+  if (supa) {
+    const { error } = await supa.from('agents').insert({ username, is_admin: !!isAdmin, disabled: false, password_hash: cred.hash, password_salt: cred.salt, password_iter: cred.iter });
+    if (error) { console.warn('[db] agent create error', error.message||error); return false; }
+    return true;
+  }
+  if (!dbPool) return false;
   await dbQuery(`insert into public.agents (username, is_admin, disabled, password_hash, password_salt, password_iter) values ($1,$2,false,$3,$4,$5)`, [username, !!isAdmin, cred.hash, cred.salt, cred.iter]);
   return true;
 }
 async function dbAgentDelete(username) {
+  if (supa) { const { error } = await supa.from('agents').delete().eq('username', username); if (error) { console.warn('[db] agent delete error', error.message||error); return false; } return true; }
   if (!dbPool) return false;
   await dbQuery(`delete from public.agents where username=$1`, [username]);
   return true;
 }
 async function dbAgentSetPassword(username, password) {
-  if (!dbPool) return false;
   const cred = hashPassword(password);
+  if (supa) { const { error } = await supa.from('agents').update({ password_hash: cred.hash, password_salt: cred.salt, password_iter: cred.iter }).eq('username', username); if (error) { console.warn('[db] agent set pw error', error.message||error); return false; } return true; }
+  if (!dbPool) return false;
   await dbQuery(`update public.agents set password_hash=$2, password_salt=$3, password_iter=$4 where username=$1`, [username, cred.hash, cred.salt, cred.iter]);
   return true;
 }
 
 async function seedAdminPasswordIfNeeded() {
-  if (!dbPool) return;
   try {
-    const r = await dbQuery(`select username, password_hash from public.agents where username='admin'`, []);
-    const row = r && r.rows && r.rows[0];
     const def = process.env.ADMIN_DEFAULT_PASSWORD;
-    if (row && !row.password_hash && def) {
-      await dbAgentSetPassword('admin', def);
-      console.log('[auth] Seeded admin password from ADMIN_DEFAULT_PASSWORD');
+    if (supa) {
+      const { data, error } = await supa.from('agents').select('username,password_hash').eq('username','admin').maybeSingle();
+      if (!error && data && !data.password_hash && def) {
+        await dbAgentSetPassword('admin', def);
+        console.log('[auth] Seeded admin password from ADMIN_DEFAULT_PASSWORD (supa)');
+      }
+      return;
+    }
+    if (dbPool) {
+      const r = await dbQuery(`select username, password_hash from public.agents where username='admin'`, []);
+      const row = r && r.rows && r.rows[0];
+      if (row && !row.password_hash && def) {
+        await dbAgentSetPassword('admin', def);
+        console.log('[auth] Seeded admin password from ADMIN_DEFAULT_PASSWORD');
+      }
     }
   } catch (e) { console.warn('[auth] seed admin password error', e && e.message ? e.message : e); }
 }
-if (dbPool) { seedAdminPasswordIfNeeded(); }
+if (dbPool || supa) { seedAdminPasswordIfNeeded(); }
 
 async function upsertCallRow(row) {
   if (!dbPool) return;
@@ -434,9 +479,10 @@ app.get('/debug/env', (req, res) => {
 // Simple DB health check (useful on Render)
 app.get('/debug/db', async (req, res) => {
   try {
-    if (!dbPool) return res.status(503).json({ ok:false, error:'DB pool not initialized (missing DATABASE_URL?)' });
+    if (supa) return res.json({ ok:true, mode:'supabase' });
+    if (!dbPool) return res.status(503).json({ ok:false, error:'DB not initialized (missing SUPABASE_* or DATABASE_URL?)' });
     const r = await dbQuery('select now() as now', []);
-    return res.json({ ok:true, now: (r && r.rows && r.rows[0] && r.rows[0].now) || null });
+    return res.json({ ok:true, mode:'pg', now: (r && r.rows && r.rows[0] && r.rows[0].now) || null });
   } catch (e) {
     return res.status(500).json({ ok:false, error: e && e.message ? e.message : String(e) });
   }
@@ -906,7 +952,17 @@ app.get('/reports/calls', requireAuth, async (req, res) => {
     const statusQ = req.query.status ? String(req.query.status).toLowerCase() : '';
     const q = req.query.q ? String(req.query.q).toLowerCase() : '';
 
-    if (dbPool) {
+    if (supa) {
+      let qbuilder = supa.from('calls').select('timestamp, from_number:from_number, to_number:to_number, direction:type, status, agent, answered_by:answeredBy, duration_sec:durationSec, call_sid:callSid');
+      if (startQ) qbuilder = qbuilder.gte('timestamp', startQ.toISOString());
+      if (endQ) qbuilder = qbuilder.lte('timestamp', endQ.toISOString());
+      if (dirQ) qbuilder = qbuilder.eq('direction', dirQ);
+      if (statusQ) qbuilder = qbuilder.eq('status', statusQ);
+      if (q) qbuilder = qbuilder.or(`from_number.ilike.%${q}%,to_number.ilike.%${q}%`);
+      const { data, error } = await qbuilder.order('timestamp', { ascending: false }).limit(1000);
+      if (error) { console.warn('[reports] supa error', error.message||error); return res.json({ rows: [] }); }
+      return res.json({ rows: data || [] });
+    } else if (dbPool) {
       const where = [];
       const vals = [];
       if (startQ) { vals.push(startQ.toISOString()); where.push(`timestamp >= $${vals.length}`); }
