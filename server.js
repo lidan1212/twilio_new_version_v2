@@ -334,24 +334,61 @@ function addEvent(number, event) {
   return record;
 }
 
-function summarizeConversations() {
+async function summarizeConversationsDB() {
+  if (!supa) return null;
+  try {
+    // Pull recent window from both messages and calls, then fold in memory
+    const sinceIso = new Date(Date.now() - 14*24*3600*1000).toISOString(); // last 14 days
+    const [mRes, cRes] = await Promise.all([
+      supa.from('messages').select('timestamp, from_number, to_number, body, direction').gte('timestamp', sinceIso).order('timestamp', { ascending: false }).limit(2000),
+      supa.from('calls').select('timestamp, from_number, to_number, status, direction').gte('timestamp', sinceIso).order('timestamp', { ascending: false }).limit(2000),
+    ]);
+    const list = new Map();
+    function touch(number, ev){
+      const prev = list.get(number) || { number, lastAt: null, count: 0, lastType: null, lastDirection: null, lastText: '' };
+      prev.count += 1;
+      const ts = ev.timestamp || new Date().toISOString();
+      if (!prev.lastAt || String(ts).localeCompare(prev.lastAt) > 0){
+        prev.lastAt = ts;
+        prev.lastType = ev.type;
+        prev.lastDirection = ev.direction || null;
+        prev.lastText = ev.type==='sms' ? (ev.body||'') : (ev.status||'call');
+      }
+      list.set(number, prev);
+    }
+    if (!mRes.error && Array.isArray(mRes.data)){
+      for (const m of mRes.data){
+        const other = (m.direction==='outbound') ? (m.to_number||'') : (m.from_number||'');
+        touch(normalizeNumber(other), { type:'sms', direction:m.direction, body:m.body, timestamp:m.timestamp });
+      }
+    }
+    if (!cRes.error && Array.isArray(cRes.data)){
+      for (const c of cRes.data){
+        const other = (c.direction==='outbound') ? (c.to_number||'') : (c.from_number||'');
+        touch(normalizeNumber(other), { type:'call', direction:c.direction, status:c.status, timestamp:c.timestamp });
+      }
+    }
+    return Array.from(list.values()).sort((a,b)=> (b.lastAt||'').localeCompare(a.lastAt||''));
+  } catch (e) { console.warn('[conv] summarize DB error', e && e.message ? e.message : e); return null; }
+}
+
+function summarizeConversationsMem(){
   const list = [];
   for (const conv of conversations.values()) {
     const last = conv.events[conv.events.length - 1];
-    list.push({
-      number: conv.number,
-      lastType: last ? last.type : null,
-      lastDirection: last ? last.direction : null,
-      lastText: last ? (last.type === 'sms' ? (last.body || '') : (last.status || last.type)) : '',
-      lastAt: last ? last.timestamp : null,
-      count: conv.events.length,
-    });
+    list.push({ number: conv.number, lastType: last ? last.type : null, lastDirection: last ? last.direction : null, lastText: last ? (last.type === 'sms' ? (last.body || '') : (last.status || last.type)) : '', lastAt: last ? last.timestamp : null, count: conv.events.length });
   }
   return list.sort((a,b) => (b.lastAt || '').localeCompare(a.lastAt || ''));
 }
+async function summarizeConversations(){
+  const db = await summarizeConversationsDB();
+  if (db && Array.isArray(db)) return db;
+  return summarizeConversationsMem();
+}
 
-function emitConversations() {
-  io.emit('conversations:all', summarizeConversations());
+async function emitConversations() {
+  const list = await summarizeConversations();
+  io.emit('conversations:all', list);
 }
 
 // Basic request logging
@@ -782,6 +819,22 @@ app.post('/messages/send', async (req, res) => {
     const msg = await restClient.messages.create(opts);
     addEvent(to, { type: 'sms', direction: 'outbound', body, sid: msg.sid, from: opts.from || 'MSID', to: normalizeNumber(to) });
     emitConversations();
+    // Persist to Supabase (if configured)
+    try {
+      if (supa) {
+        const rec = {
+          timestamp: new Date(),
+          direction: 'outbound',
+          from_number: opts.from || null,
+          to_number: normalizeNumber(to),
+          body,
+          status: msg && msg.status || 'sent',
+          message_sid: msg && msg.sid || null,
+        };
+        const { error } = await supa.from('messages').upsert(rec, { onConflict: 'message_sid' });
+        if (error) console.warn('[db] messages.send supa error', error.message||error);
+      }
+    } catch (e) { console.warn('[db] messages.send persist error', e && e.message ? e.message : e); }
     res.json({ ok: true, sid: msg.sid });
   } catch (e) {
     console.error('[messages/send] error', e);
@@ -798,6 +851,22 @@ app.post('/sms/incoming', (req, res) => {
       addEvent(from, { type: 'sms', direction: 'inbound', body, from: normalizeNumber(from), to: normalizeNumber(req.body.To || '') });
       emitConversations();
     }
+    // Persist inbound message
+    try {
+      if (supa) {
+        const rec = {
+          timestamp: new Date(),
+          direction: 'inbound',
+          from_number: normalizeNumber(from),
+          to_number: normalizeNumber(req.body && (req.body.To||'') ),
+          body,
+          status: req.body && req.body.SmsStatus || 'received',
+          message_sid: req.body && req.body.MessageSid || null,
+        };
+        const { error } = await supa.from('messages').upsert(rec, { onConflict: 'message_sid' });
+        if (error) console.warn('[db] sms.incoming supa error', error.message||error);
+      }
+    } catch (e) { console.warn('[db] sms.incoming persist error', e && e.message ? e.message : e); }
     const r = new twiml.MessagingResponse();
     r.message('Received');
     res.type('text/xml').send(r.toString());
@@ -926,13 +995,38 @@ app.post('/calls/answered', (req, res) => {
 });
 
 // Conversations API
-app.get('/conversations', (req, res) => {
-  res.json({ conversations: summarizeConversations() });
+app.get('/conversations', async (req, res) => {
+  try { const list = await summarizeConversations(); res.json({ conversations: list }); } catch (e) { res.json({ conversations: [] }); }
 });
 
-app.get('/conversations/:number', (req, res) => {
-  const conv = getConversation(req.params.number);
-  res.json({ number: conv.number, events: conv.events });
+app.get('/conversations/:number', async (req, res) => {
+  try {
+    const num = normalizeNumber(req.params.number);
+    if (supa) {
+      const [mRes, cRes] = await Promise.all([
+        supa.from('messages').select('timestamp, from_number, to_number, body, direction').or(`from_number.eq.${num},to_number.eq.${num}`).order('timestamp',{ ascending:true }).limit(2000),
+        supa.from('calls').select('timestamp, from_number, to_number, status, direction, duration_sec, recording_sid, recording_url, call_sid').or(`from_number.eq.${num},to_number.eq.${num}`).order('timestamp',{ ascending:true }).limit(2000),
+      ]);
+      const events = [];
+      if (!mRes.error && Array.isArray(mRes.data)){
+        for (const m of mRes.data){
+          events.push({ type:'sms', timestamp: m.timestamp, direction: (normalizeNumber(m.from_number)===num ? 'inbound' : 'outbound'), body: m.body, from: normalizeNumber(m.from_number||''), to: normalizeNumber(m.to_number||'') });
+        }
+      }
+      if (!cRes.error && Array.isArray(cRes.data)){
+        for (const c of cRes.data){
+          events.push({ type:'call', timestamp: c.timestamp, direction: (normalizeNumber(c.from_number)===num ? 'inbound' : 'outbound'), status: c.status, durationSec: c.duration_sec||null, from: normalizeNumber(c.from_number||''), to: normalizeNumber(c.to_number||''), recordingSid: c.recording_sid||null, recordingUrl: c.recording_url||null, callSid: c.call_sid||null });
+        }
+      }
+      events.sort((a,b)=> String(a.timestamp||'').localeCompare(String(b.timestamp||'')));
+      return res.json({ number: num, events });
+    }
+    // Fallback: memory
+    const conv = getConversation(num);
+    res.json({ number: conv.number, events: conv.events });
+  } catch (e) {
+    res.json({ number: req.params.number, events: [] });
+  }
 });
 
 // Recents API
