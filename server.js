@@ -90,6 +90,9 @@ if (process.env.DATABASE_URL) {
       const host = u.hostname;
       let v4 = null;
       try { const rr = await dns.promises.lookup(host, { family: 4 }); v4 = rr && rr.address; } catch (e) { console.warn('[db] IPv4 lookup failed, falling back to hostname', e && e.message ? e.message : e); }
+      const forceLookup = (hostname, options, callback) => {
+        try { return dns.lookup(hostname, { family: 4 }, callback); } catch (e) { return callback(e); }
+      };
       const poolOpts = v4 ? {
         host: v4,
         port: Number(u.port || 5432),
@@ -98,7 +101,8 @@ if (process.env.DATABASE_URL) {
         database: (u.pathname || '').replace(/^\//,''),
         // pass original hostname for TLS SNI while forcing IPv4 address for socket connect
         ssl: { rejectUnauthorized: false, servername: host },
-      } : { connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } };
+        lookup: forceLookup,
+      } : { connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, lookup: forceLookup };
       dbPool = new Pool(poolOpts);
       // simple probe
       const probe = await dbPool.query('select 1 as x');
