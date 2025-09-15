@@ -1,5 +1,7 @@
 // server.js
 require('dotenv').config();
+const dns = require('dns');
+try { dns.setDefaultResultOrder && dns.setDefaultResultOrder('ipv4first'); } catch(_) {}
 const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
@@ -403,6 +405,17 @@ app.get('/debug/env', (req, res) => {
       TWILIO_PHONE_NUMBER: mask(process.env.TWILIO_PHONE_NUMBER),
     },
   });
+});
+
+// Simple DB health check (useful on Render)
+app.get('/debug/db', async (req, res) => {
+  try {
+    if (!dbPool) return res.status(503).json({ ok:false, error:'DB pool not initialized (missing DATABASE_URL?)' });
+    const r = await dbQuery('select now() as now', []);
+    return res.json({ ok:true, now: (r && r.rows && r.rows[0] && r.rows[0].now) || null });
+  } catch (e) {
+    return res.status(500).json({ ok:false, error: e && e.message ? e.message : String(e) });
+  }
 });
 
 // Endpoint to generate a Twilio Access Token for the client
