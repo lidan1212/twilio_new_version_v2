@@ -180,7 +180,6 @@ function startCall(number){ try{ if(typeof window._placeOutboundCall==='function
     }
   }
   if(fromSelect && fromSelect.value) params.CallerId=fromSelect.value;
-  if (AGENT_ID) params.Agent = AGENT_ID;
   statusDiv.textContent=`Calling ${params.To}...`;
   const conn=device.connect({ params });
   if(conn){
