@@ -93,7 +93,31 @@ async function setupSocket(){ try{ if(typeof io==='undefined') await loadScript(
             break;
           }
         }
-        if (!found) { incomingQueue.push({ conn:null, from:e.from, to:e.to, toFriendly:e.toFriendlyName, callSid:e.callSid, autoAnswer:false }); }
+        if (!found) { incomingQueue.push({ conn:null, from:e.from, to:e.to, toFriendly:e.toFriendlyName, callSid:e.callSid, autoAnswer:false })
+      socket.on('call-status-update', (data) => {
+        const { callSid, status } = data || {};
+        try {
+          const currentCallSid = (activeConnection && activeConnection.parameters && activeConnection.parameters.CallSid) || null;
+          if (currentCallSid && callSid && currentCallSid === callSid) {
+            const endStates = ['completed', 'canceled', 'no-answer', 'failed', 'busy'];
+            if (endStates.includes(String(status || '').toLowerCase())) {
+              callActive = false;
+              callPhase = 'Disconnected';
+              callPeer = null;
+              if (activeConnection && typeof activeConnection.disconnect === 'function') {
+                try { activeConnection.disconnect(); } catch(_) {}
+              }
+              activeConnection = null;
+              stopCallTimer();
+              renderDialerState();
+              renderCallModal();
+            }
+          }
+        } catch (e) {
+          console.warn('call-status-update handler error', e);
+        }
+      });
+; }
         renderCallModal();
       });
     } }catch(e){ console.warn('socket setup failed',e);} }
@@ -531,29 +555,3 @@ async function initializeDevice(){ try{ if(!cachedToken) await fetchToken(); if(
       renderCallModal(); renderQueue(); updateBadges();
     });
     device.on('connect',(connection)=>{ callActive=true; activeConnection=connection; callPhase='Connected'; if(!callStartTs) callStartTs=Date.now(); try{ const p=connection&&connection.parameters||{}; callPeer = callPeer || p.From || p.Caller || p.To || p.Called || callPeer; }catch(_){} startCallTimer(); renderDialerState(); renderCallModal(); try{ if(typeof connection.on==='function'){ connection.on('disconnect',()=>{ callActive=false; activeConnection=null; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; try{ incomingQueue = (incomingQueue||[]).filter(it=> !(it && it.conn && it.conn===connection)); }catch(_){} try{ callPeer=null; }catch(_){} renderDialerState(); renderCallModal(); }); connection.on('cancel',()=>{ callActive=false; activeConnection=null; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; try{ incomingQueue = (incomingQueue||[]).filter(it=> !(it && it.conn && it.conn===connection)); }catch(_){} try{ callPeer=null; }catch(_){} renderDialerState(); renderCallModal(); }); } }catch(_){} }); device.on('disconnect',()=>{ callActive=false; activeConnection=null; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; try{ callPeer=null; }catch(_){} renderDialerState(); renderCallModal(); }); device.register(); }catch(err){ console.error('[client] init error:',err); statusDiv.textContent='Could not fetch token: '+(err&&err.message?err.message:String(err)); } }
-
-
-/* Injected: call-status listener to end call on parent/child completion */
-function __attachStatus(socket){
-  socket.on('call-status-update', (data) => {
-    const { parentSid, childSid, status, callSid } = data || {};
-    try {
-      const activeSid = (activeConnection && activeConnection.parameters && activeConnection.parameters.CallSid) || null;
-      const match = activeSid && (activeSid === parentSid || activeSid === childSid || activeSid === callSid);
-      const endStates = ['completed', 'canceled', 'no-answer', 'failed', 'busy'];
-      if (match && endStates.includes(String(status || '').toLowerCase())) {
-        callActive = false;
-        callPhase = 'Disconnected';
-        callPeer = null;
-        try { device && device.disconnectAll && device.disconnectAll(); } catch(_) {}
-        if (activeConnection && typeof activeConnection.disconnect === 'function') {
-          try { activeConnection.disconnect(); } catch(_) {}
-        }
-        activeConnection = null;
-        stopCallTimer();
-        renderDialerState();
-        renderCallModal();
-      }
-    } catch (e) { console.warn('call-status-update handler error', e); }
-  });
-}
