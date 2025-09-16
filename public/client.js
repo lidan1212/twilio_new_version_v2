@@ -158,14 +158,46 @@ if(modalRejectBtn) modalRejectBtn.onclick=()=>{ const next=incomingQueue[0]; if(
 // Conversations
 async function initialFetch(){ try{ const r=await fetch('/conversations'); const j=await r.json(); conversations=j.conversations||[]; renderConversationList(); }catch(e){ console.warn('Failed to fetch conversations',e);} }
 
-function renderConversationList(){ if(!conversationListEl) return; conversationListEl.innerHTML=''; const q=(searchInput&&searchInput.value||'').trim().toLowerCase(); (conversations||[]).filter(c=>!q||(c.number||'').toLowerCase().includes(q)).forEach(c=>{ const li=document.createElement('li'); li.className='conversation-item'; li.dataset.number=c.number; const meta=document.createElement('div'); meta.className='conversation-meta'; const title=document.createElement('div'); title.className='conversation-title'; title.textContent=c.number; const sub=document.createElement('div'); sub.className='conversation-sub'; sub.textContent=c.lastText||''; meta.appendChild(title); meta.appendChild(sub); const actions=document.createElement('div'); const btn=document.createElement('button'); btn.className='call-link'; btn.textContent='Call'; btn.addEventListener('click',(e)=>{ e.stopPropagation(); startCall(c.number); }); actions.appendChild(btn); li.appendChild(meta); li.appendChild(actions); li.addEventListener('click',()=>selectConversation(c.number)); conversationListEl.appendChild(li); }); }
+function renderConversationList(){ if(!conversationListEl) return; conversationListEl.innerHTML=''; const q=(searchInput&&searchInput.value||'').trim().toLowerCase(); (conversations||[]).filter(c=>!q||(c.number||'').toLowerCase().includes(q)).forEach(c=>{ const li=document.createElement('li'); li.className='conversation-item'; li.dataset.number=c.number; const meta=document.createElement('div'); meta.className='conversation-meta'; const title=document.createElement('div'); title.className='conversation-title'; title.textContent=c.number; const sub=document.createElement('div'); sub.className='conversation-sub'; sub.textContent=c.lastText||''; meta.appendChild(title); meta.appendChild(sub); const actions=document.createElement('div'); const btn=document.createElement('button'); btn.className='call-link'; btn.textContent='Call'; btn.addEventListener('click',(e)=>{ e.stopPropagation(); try{ if(typeof window._placeOutboundCall==='function'){ window._placeOutboundCall(c.number); } else { startCall(c.number); } }catch(_){ startCall(c.number); } }); actions.appendChild(btn); li.appendChild(meta); li.appendChild(actions); li.addEventListener('click',()=>selectConversation(c.number)); conversationListEl.appendChild(li); }); }
 
 async function selectConversation(number){ selectedNumber=number; if(selectedNumberEl) selectedNumberEl.textContent=number; if(headerCallBtn) headerCallBtn.disabled=false; try{ const r=await fetch(`/conversations/${encodeURIComponent(number)}`); const j=await r.json(); renderThread(j.events||[]); }catch(e){ console.warn('Failed to fetch conversation',e);} }
 
-function renderThread(events){ if(!threadEl) return; threadEl.innerHTML=''; threadEl._events = (events||[]).slice(); (events||[]).forEach(ev=>{ const bubble=document.createElement('div'); const dir=ev.direction==='outbound'?'outbound':'inbound'; bubble.className=`bubble ${dir}`; if(ev.type==='sms'){ const from=ev.from||''; const to=ev.to||''; if(from||to){ const metaLine=document.createElement('div'); metaLine.textContent=`From ${from||'—'} TO ${to||'—'}`; bubble.appendChild(metaLine);} const txt=document.createElement('div'); txt.textContent=ev.body||''; bubble.appendChild(txt);} else if(ev.type==='call'){ const status=ev.status||''; const mins=ev.durationSec!=null?Math.floor(ev.durationSec/60):null; const secs=ev.durationSec!=null?(ev.durationSec%60):null; const dur=ev.durationSec!=null?`${String(mins).padStart(2,'0')}:${String(secs).padStart(2,'0')}`:''; const title=document.createElement('div'); title.textContent=`${ev.direction==='outbound'?'Outbound':'Inbound'} call ${status?`(${status})`:''} ${dur?`• ${dur}`:''}`.trim(); bubble.appendChild(title); const from=ev.from||''; const to=ev.to||''; if(from||to){ const metaFromTo=document.createElement('div'); metaFromTo.textContent=`From ${from||'—'} TO ${to||'—'}`; bubble.appendChild(metaFromTo);} if(ev.recordingSid){ const actions=document.createElement('div'); actions.className='record-actions'; const playBtn=document.createElement('button'); playBtn.className='play-btn'; playBtn.textContent='Play recording'; const audio=document.createElement('audio'); audio.controls=true; audio.src=`/recordings/${ev.recordingSid}`; audio.style.display='none'; playBtn.addEventListener('click',()=>{ audio.style.display=audio.style.display==='none'?'block':'none'; if(audio.style.display==='block'){ audio.play().catch(()=>{});} else { try{audio.pause();}catch(_){}} }); const dl=document.createElement('a'); dl.className='download-link'; dl.href=`/recordings/${ev.recordingSid}?download=1`; dl.textContent='Download'; dl.setAttribute('download',`recording-${ev.recordingSid}.mp3`); actions.appendChild(playBtn); actions.appendChild(dl); bubble.appendChild(actions); bubble.appendChild(audio);} } else { bubble.textContent=ev.type||'event'; } const meta=document.createElement('div'); meta.className='meta'; const dt=new Date(ev.timestamp||Date.now()); meta.textContent=dt.toLocaleString(); bubble.appendChild(document.createElement('br')); bubble.appendChild(meta); threadEl.appendChild(bubble); }); threadEl.scrollTop=threadEl.scrollHeight; }
+function renderThread(events){ if(!threadEl) return; threadEl.innerHTML=''; threadEl._events = (events||[]).slice(); const agentLine = (text)=>{ if(!text) return null; const el=document.createElement('div'); el.className='agent-line'; el.textContent=text; return el; }; (events||[]).forEach(ev=>{ const bubble=document.createElement('div'); const dir=ev.direction==='outbound'?'outbound':'inbound'; bubble.className=`bubble ${dir}`; if(ev.type==='sms'){ const from=ev.from||''; const to=ev.to||''; if(from||to){ const metaLine=document.createElement('div'); metaLine.textContent=`From ${from||'—'} TO ${to||'—'}`; bubble.appendChild(metaLine);} const txt=document.createElement('div'); txt.textContent=ev.body||''; bubble.appendChild(txt); if(ev.direction==='outbound' && ev.agent){ const line=agentLine(`Sent by ${ev.agent}`); if(line) bubble.appendChild(line); } } else if(ev.type==='call'){ const status=ev.status||''; const mins=ev.durationSec!=null?Math.floor(ev.durationSec/60):null; const secs=ev.durationSec!=null?(ev.durationSec%60):null; const dur=ev.durationSec!=null?`${String(mins).padStart(2,'0')}:${String(secs).padStart(2,'0')}`:''; const title=document.createElement('div'); title.textContent=`${ev.direction==='outbound'?'Outbound':'Inbound'} call ${status?`(${status})`:''} ${dur?`• ${dur}`:''}`.trim(); bubble.appendChild(title); const from=ev.from||''; const to=ev.to||''; if(from||to){ const metaFromTo=document.createElement('div'); metaFromTo.textContent=`From ${from||'—'} TO ${to||'—'}`; bubble.appendChild(metaFromTo);} const agentText = ev.direction==='inbound' ? (ev.answeredBy||ev.agent) : ev.agent; if(agentText){ const label = agentLine(ev.direction==='inbound'?`Answered by ${agentText}`:`Placed by ${agentText}`); if(label) bubble.appendChild(label); } if(ev.recordingSid){ const actions=document.createElement('div'); actions.className='record-actions'; const playBtn=document.createElement('button'); playBtn.className='play-btn'; playBtn.textContent='Play recording'; const audio=document.createElement('audio'); audio.controls=true; audio.src=`/recordings/${ev.recordingSid}`; audio.style.display='none'; playBtn.addEventListener('click',()=>{ audio.style.display=audio.style.display==='none'?'block':'none'; if(audio.style.display==='block'){ audio.play().catch(()=>{});} else { try{audio.pause();}catch(_){}} }); const dl=document.createElement('a'); dl.className='download-link'; dl.href=`/recordings/${ev.recordingSid}?download=1`; dl.textContent='Download'; dl.setAttribute('download',`recording-${ev.recordingSid}.mp3`); actions.appendChild(playBtn); actions.appendChild(dl); bubble.appendChild(actions); bubble.appendChild(audio);} } else { bubble.textContent=ev.type||'event'; } const meta=document.createElement('div'); meta.className='meta'; const dt=new Date(ev.timestamp||Date.now()); meta.textContent=dt.toLocaleString(); bubble.appendChild(document.createElement('br')); bubble.appendChild(meta); threadEl.appendChild(bubble); }); threadEl.scrollTop=threadEl.scrollHeight; }
 
 // Call controls
-function startCall(number){ if(!device) return; phoneNumberInput.value=number; const params={ To:number }; if((!fromSelect||!fromSelect.value) && threadEl && Array.isArray(threadEl._events)){ const froms=(cachedToken && Array.isArray(cachedToken.fromNumbers))? cachedToken.fromNumbers.map(e=> typeof e==='string'?e:e.number):[]; for(let i=threadEl._events.length-1;i>=0;i--){ const ev=threadEl._events[i]||{}; if(ev.to && froms.includes(ev.to)){ params.CallerId=ev.to; break; } } } if(fromSelect && fromSelect.value) params.CallerId=fromSelect.value; statusDiv.textContent=`Calling ${params.To}...`; const conn=device.connect({ params }); if(conn){ activeConnection=conn; callActive=true; renderCallModal(); hangupBtn.disabled=false; try{ if(typeof conn.on==='function'){ conn.on('ringing',()=>{ statusDiv.textContent='Ringing…'; }); conn.on('disconnect',()=>{ statusDiv.textContent='Call ended'; callBtn.disabled=false; hangupBtn.disabled=true; activeConnection=null; callActive=false; renderCallModal(); }); conn.on('cancel',()=>{ statusDiv.textContent='Call canceled'; callBtn.disabled=false; hangupBtn.disabled=true; activeConnection=null; callActive=false; renderCallModal(); }); } }catch(e){ console.warn('conn listeners error',e);} } }
+function startCall(number){ try{ if(typeof window._placeOutboundCall==='function'){ window._placeOutboundCall(number); return; } }catch(_){ }
+  if(!device) return;
+  phoneNumberInput.value=number;
+  const params={ To:number };
+  if((!fromSelect||!fromSelect.value) && threadEl && Array.isArray(threadEl._events)){
+    const froms=(cachedToken && Array.isArray(cachedToken.fromNumbers))? cachedToken.fromNumbers.map(e=> typeof e==='string'?e:e.number):[];
+    for(let i=threadEl._events.length-1;i>=0;i--){
+      const ev=threadEl._events[i]||{};
+      if(ev.to && froms.includes(ev.to)){
+        params.CallerId=ev.to;
+        break;
+      }
+    }
+  }
+  if(fromSelect && fromSelect.value) params.CallerId=fromSelect.value;
+  statusDiv.textContent=`Calling ${params.To}...`;
+  const conn=device.connect({ params });
+  if(conn){
+    activeConnection=conn; callActive=true; callPeer=number; callPhase='Connecting'; startCallTimer();
+    try{ if(typeof window._renderFlyoutDialerState==='function') window._renderFlyoutDialerState(); }catch(_){ }
+    if(typeof window._openDialer==='function'){
+      try{ window._openDialer(number); }catch(_){ }
+    }
+    renderCallModal(); hangupBtn.disabled=false;
+    try{
+      if(typeof conn.on==='function'){
+        conn.on('ringing',()=>{ statusDiv.textContent='Ringing…'; callPhase='Ringing'; try{ if(typeof window._renderFlyoutDialerState==='function') window._renderFlyoutDialerState(); }catch(_){ } });
+        conn.on('disconnect',()=>{ statusDiv.textContent='Call ended'; callBtn.disabled=false; hangupBtn.disabled=true; activeConnection=null; callActive=false; callPhase='Disconnected'; stopCallTimer(); callPeer=null; try{ if(typeof window._renderFlyoutDialerState==='function') window._renderFlyoutDialerState(); }catch(_){ } renderCallModal(); });
+        conn.on('cancel',()=>{ statusDiv.textContent='Call canceled'; callBtn.disabled=false; hangupBtn.disabled=true; activeConnection=null; callActive=false; callPhase='Disconnected'; stopCallTimer(); callPeer=null; try{ if(typeof window._renderFlyoutDialerState==='function') window._renderFlyoutDialerState(); }catch(_){ } renderCallModal(); });
+      }
+    }catch(e){ console.warn('conn listeners error',e); }
+  }
+}
 
 hangupBtn.addEventListener('click', async ()=>{ try{ hangupBtn.disabled=true; statusDiv.textContent='Hanging up…'; if(activeConnection){ if(typeof activeConnection.disconnect==='function'){ try{ activeConnection.disconnect(); }catch(e){} } if(typeof activeConnection.cancel==='function'){ try{ activeConnection.cancel(); }catch(e){} } } else if(device && typeof device.disconnectAll==='function'){ device.disconnectAll(); } setTimeout(async ()=>{ if(!callActive) return; try{ const resp=await fetch('/hangup',{ method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ identity: currentIdentity, callSid: (activeConnection && activeConnection.parameters && activeConnection.parameters.CallSid) || undefined })}); console.log('[client] /hangup status', resp.status); }catch(e){ console.warn('hangup fallback failed',e);} }, 1200); }catch(e){ console.error('hangup error',e);} });
 
@@ -332,7 +364,17 @@ if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Ente
   function focusDial(){ if(dialInput){ try{ dialInput.focus(); }catch(_){} } }
 
   function renderDialerState(){ if(!flyout) return; flyout.classList.toggle('active-call', !!callActive); if(flyoutCall){ flyoutCall.textContent = callActive? 'Hang Up' : 'Call'; }
-    if(flyoutMute){ if(callActive){ flyoutMute.classList.remove('hidden'); flyoutMute.textContent = isMuted? 'Unmute':'Mute'; flyoutMute.classList.toggle('muted', !!isMuted); } else { flyoutMute.classList.add('hidden'); } }
+    if(flyoutMute){
+      if(callActive){
+        flyoutMute.classList.remove('hidden');
+        const icon = isMuted ? '🔇' : '🎙️';
+        const label = isMuted ? 'Unmute' : 'Mute';
+        flyoutMute.innerHTML = `<span class="icon">${icon}</span><span class="label">${label}</span>`;
+        flyoutMute.classList.toggle('muted', !!isMuted);
+      } else {
+        flyoutMute.classList.add('hidden');
+      }
+    }
     const dot=document.getElementById('flyout-status-dot'); const txt=document.getElementById('flyout-status-text');
     if(dot){ dot.className='status-dot'; const phase=(callPhase||'').toLowerCase(); if(phase==='connected') dot.classList.add('state-connected'); else if(phase==='connecting') dot.classList.add('state-connecting'); else if(phase==='ringing') dot.classList.add('state-ringing'); else if(phase==='disconnected') dot.classList.add('state-disconnected'); else dot.classList.add('state-idle'); }
     if(txt){
@@ -442,6 +484,23 @@ if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Ente
   setInterval(()=>{ const n=(incomingQueue||[]).length; if(n!==_qPrev){ _qPrev=n; renderQueue(); updateBadges(); }
     if(_activePrev!==!!callActive || _mutePrev!==!!isMuted){ _activePrev=!!callActive; _mutePrev=!!isMuted; renderDialerState(); renderQueue(); }
   }, 350);
+
+  try {
+    window._openDialer = (num) => {
+      openFlyout();
+      activateTab('keypad');
+      if(typeof num==='string' && num){ setDialValue(num); }
+      focusDial();
+    };
+    window._placeOutboundCall = (num, from) => {
+      if(typeof num==='string' && num){ setDialValue(num); }
+      if(flyoutFromSelect && fromSelect && from){ try{ flyoutFromSelect.value = from; fromSelect.value = from; }catch(_){ } }
+      openFlyout();
+      activateTab('keypad');
+      const callerFrom = from || (flyoutFromSelect && flyoutFromSelect.value);
+      if(typeof num==='string' && num){ placeOutboundCall(num, callerFrom); }
+    };
+  } catch(_) {}
 })();
 
 async function initializeDevice(){ try{ if(!cachedToken) await fetchToken(); if(typeof Twilio==='undefined') throw new Error('Twilio SDK failed to load'); device=new Twilio.Device(cachedToken.token,{ codecPreferences:['opus','pcmu'], logLevel:'debug', allowIncomingWhileBusy: true }); device.on('registered',()=>{ statusDiv.textContent='Ready to make calls'; callBtn.disabled=false; }); device.on('unregistered',()=>{ statusDiv.textContent='Device unregistered'; callBtn.disabled=true; hangupBtn.disabled=true; }); device.on('error',(e)=>{ console.error('Twilio.Device Error:',e); statusDiv.textContent='Error: '+(e&&e.message?e.message:String(e)); });

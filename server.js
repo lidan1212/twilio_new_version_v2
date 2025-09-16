@@ -440,7 +440,7 @@ async function summarizeConversationsDB() {
     // Pull recent window from both messages and calls, then fold in memory
     const sinceIso = new Date(Date.now() - 14*24*3600*1000).toISOString(); // last 14 days
     const [mRes, cRes] = await Promise.all([
-      supa.from('messages').select('timestamp, from_number, to_number, body, direction').gte('timestamp', sinceIso).order('timestamp', { ascending: false }).limit(2000),
+      supa.from('messages').select('timestamp, from_number, to_number, body, direction, agent').gte('timestamp', sinceIso).order('timestamp', { ascending: false }).limit(2000),
       supa.from('calls').select('timestamp, from_number, to_number, status, direction').gte('timestamp', sinceIso).order('timestamp', { ascending: false }).limit(2000),
     ]);
     const list = new Map();
@@ -459,7 +459,7 @@ async function summarizeConversationsDB() {
     if (!mRes.error && Array.isArray(mRes.data)){
       for (const m of mRes.data){
         const other = (m.direction==='outbound') ? (m.to_number||'') : (m.from_number||'');
-        touch(normalizeNumber(other), { type:'sms', direction:m.direction, body:m.body, timestamp:m.timestamp });
+        touch(normalizeNumber(other), { type:'sms', direction:m.direction, body:m.body, timestamp:m.timestamp, agent: m.agent || null });
       }
     }
     if (!cRes.error && Array.isArray(cRes.data)){
@@ -908,6 +908,7 @@ app.post('/messages/send', async (req, res) => {
 
     const config = await readConfig();
     const allowedFrom = config.selectedNumbers || [];
+    const agentUser = (req.user && req.user.username) || (req.body && req.body.agent) || null;
 
     const opts = { to, body };
     const requestedFrom = req.body && req.body.from ? normalizeNumber(req.body.from) : null;
@@ -917,7 +918,7 @@ app.post('/messages/send', async (req, res) => {
       opts.from = (requestedFrom && allowedFrom.includes(requestedFrom)) ? requestedFrom : (allowedFrom[0] || process.env.TWILIO_PHONE_NUMBER);
     }
     const msg = await restClient.messages.create(opts);
-    addEvent(to, { type: 'sms', direction: 'outbound', body, sid: msg.sid, from: opts.from || 'MSID', to: normalizeNumber(to) });
+    addEvent(to, { type: 'sms', direction: 'outbound', body, sid: msg.sid, from: opts.from || 'MSID', to: normalizeNumber(to), agent: agentUser || undefined });
     emitConversations();
     // Persist to Supabase (if configured)
     try {
@@ -931,6 +932,7 @@ app.post('/messages/send', async (req, res) => {
           status: msg && msg.status || 'sent',
           message_sid: msg && msg.sid || null,
         };
+        if (agentUser) rec.agent = agentUser;
         const { error } = await supa.from('messages').upsert(rec, { onConflict: 'message_sid' });
         if (error) console.warn('[db] messages.send supa error', error.message||error);
       }
@@ -1106,13 +1108,13 @@ app.get('/conversations/:number', async (req, res) => {
     const num = normalizeNumber(req.params.number);
     if (supa) {
       const [mRes, cRes] = await Promise.all([
-        supa.from('messages').select('timestamp, from_number, to_number, body, direction').or(`from_number.eq.${num},to_number.eq.${num}`).order('timestamp',{ ascending:true }).limit(2000),
+        supa.from('messages').select('timestamp, from_number, to_number, body, direction, agent').or(`from_number.eq.${num},to_number.eq.${num}`).order('timestamp',{ ascending:true }).limit(2000),
         supa.from('calls').select('timestamp, from_number, to_number, status, direction, duration_sec, recording_sid, recording_url, call_sid').or(`from_number.eq.${num},to_number.eq.${num}`).order('timestamp',{ ascending:true }).limit(2000),
       ]);
       const events = [];
       if (!mRes.error && Array.isArray(mRes.data)){
         for (const m of mRes.data){
-          events.push({ type:'sms', timestamp: m.timestamp, direction: (normalizeNumber(m.from_number)===num ? 'inbound' : 'outbound'), body: m.body, from: normalizeNumber(m.from_number||''), to: normalizeNumber(m.to_number||'') });
+          events.push({ type:'sms', timestamp: m.timestamp, direction: (normalizeNumber(m.from_number)===num ? 'inbound' : 'outbound'), body: m.body, from: normalizeNumber(m.from_number||''), to: normalizeNumber(m.to_number||''), agent: m.agent || null });
         }
       }
       if (!cRes.error && Array.isArray(cRes.data)){
