@@ -120,7 +120,7 @@ const callRecords = loadCallRecords();
 
 // Supabase client (HTTPS) — preferred in production
 let supa = null;
-(async () => {
+const supaReady = (async () => {
   try {
     const supaUrl = process.env.SUPABASE_URL;
     const supaKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
@@ -131,44 +131,54 @@ let supa = null;
     }
   } catch (e) {
     console.error('[db] supabase init error', e && e.message ? e.message : e);
+    throw e;
   }
+  return supa;
 })();
 
 // --- Database (Supabase/Postgres) ---
 let dbPool = null;
-if (process.env.DATABASE_URL) {
-  (async () => {
-    try {
-      // Force IPv4 by resolving the host and building Pool with explicit host IP
-      const u = new URL(process.env.DATABASE_URL.replace('postgresql://','postgres://'));
-      const host = u.hostname;
-      const hostOverride = process.env.PGHOSTADDR || null; // optional IPv4 override via env
-      let v4 = hostOverride || null;
-      if (!v4) {
-        try { const rr = await dns.promises.lookup(host, { family: 4 }); v4 = rr && rr.address; } catch (e) { console.warn('[db] IPv4 lookup failed, falling back to hostname', e && e.message ? e.message : e); }
+const dbReady = (async () => {
+  if (!process.env.DATABASE_URL) return null;
+  try {
+    // Force IPv4 by resolving the host and building Pool with explicit host IP
+    const u = new URL(process.env.DATABASE_URL.replace('postgresql://','postgres://'));
+    const host = u.hostname;
+    const hostOverride = process.env.PGHOSTADDR || null; // optional IPv4 override via env
+    let v4 = hostOverride || null;
+    if (!v4) {
+      try {
+        const rr = await dns.promises.lookup(host, { family: 4 });
+        v4 = rr && rr.address;
+      } catch (e) {
+        console.warn('[db] IPv4 lookup failed, falling back to hostname', e && e.message ? e.message : e);
       }
-      const forceLookup = (hostname, options, callback) => {
-        try { return dns.lookup(hostname, { family: 4 }, callback); } catch (e) { return callback(e); }
-      };
-      const poolOpts = v4 ? {
-        host: v4,
-        port: Number(u.port || 5432),
-        user: decodeURIComponent(u.username || ''),
-        password: decodeURIComponent(u.password || ''),
-        database: (u.pathname || '').replace(/^\//,''),
-        // pass original hostname for TLS SNI while forcing IPv4 address for socket connect
-        ssl: { rejectUnauthorized: false, servername: host },
-        lookup: forceLookup,
-      } : { connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, lookup: forceLookup };
-      dbPool = new Pool(poolOpts);
-      // simple probe
-      const probe = await dbPool.query('select 1 as x');
-      if (probe && probe.rows && probe.rows[0] && probe.rows[0].x === 1) {
-        console.log('[db] Connected pool', v4 ? `(ipv4 ${v4})` : '(default hostname)');
-      }
-    } catch (e) { console.error('[db] init error', e && e.message ? e.message : e); }
-  })();
-}
+    }
+    const forceLookup = (hostname, options, callback) => {
+      try { return dns.lookup(hostname, { family: 4 }, callback); } catch (e) { return callback(e); }
+    };
+    const poolOpts = v4 ? {
+      host: v4,
+      port: Number(u.port || 5432),
+      user: decodeURIComponent(u.username || ''),
+      password: decodeURIComponent(u.password || ''),
+      database: (u.pathname || '').replace(/^\//,''),
+      // pass original hostname for TLS SNI while forcing IPv4 address for socket connect
+      ssl: { rejectUnauthorized: false, servername: host },
+      lookup: forceLookup,
+    } : { connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, lookup: forceLookup };
+    dbPool = new Pool(poolOpts);
+    // simple probe
+    const probe = await dbPool.query('select 1 as x');
+    if (probe && probe.rows && probe.rows[0] && probe.rows[0].x === 1) {
+      console.log('[db] Connected pool', v4 ? `(ipv4 ${v4})` : '(default hostname)');
+    }
+  } catch (e) {
+    console.error('[db] init error', e && e.message ? e.message : e);
+    throw e;
+  }
+  return dbPool;
+})();
 
 async function dbQuery(text, params) {
   if (!dbPool) return null;
@@ -1563,19 +1573,23 @@ app.get('/vendor/twilio-voice.js', (req, res) => {
 });
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
-server.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});
 
 async function startServer() {
   try {
-    // If you have async initializers for supa/dbPool, await them here
-    // e.g., supa = await initSupabase(); dbPool = await initPgPool();
-    const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+    await supaReady;
+    await dbReady;
+    try {
+      if (dbPool || supa) {
+        await seedAdminPasswordIfNeeded();
+      }
+    } catch (e) {
+      console.warn('[auth] seed admin password deferred error', e && e.message ? e.message : e);
+    }
     server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
   } catch (e) {
     console.error('[startServer] fatal init error', e && e.message ? e.message : e);
     process.exit(1);
   }
 }
+
 startServer();
