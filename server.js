@@ -68,6 +68,7 @@ const DEFAULT_AGENT_IDENTITY = process.env.DEFAULT_AGENT_IDENTITY || 'admin';
 // Simple persistent store for selected/app numbers
 const DATA_DIR = path.join(__dirname, 'data');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
+const CALLS_FILE = path.join(DATA_DIR, 'calls.json');
 function loadStore() {
   try {
     if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -90,6 +91,32 @@ function saveStore(j) {
   } catch (e) { console.warn('[store] save error', e); }
 }
 const store = loadStore();
+
+function loadCallRecords() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (!fs.existsSync(CALLS_FILE)) {
+      fs.writeFileSync(CALLS_FILE, JSON.stringify([], null, 2));
+    }
+    const raw = fs.readFileSync(CALLS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed;
+  } catch (e) {
+    console.warn('[calls] load error', e && e.message ? e.message : e);
+  }
+  return [];
+}
+
+function saveCallRecords(records) {
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(CALLS_FILE, JSON.stringify(records, null, 2));
+  } catch (e) {
+    console.warn('[calls] save error', e && e.message ? e.message : e);
+  }
+}
+
+const callRecords = loadCallRecords();
 
 // Supabase client (HTTPS) — preferred in production
 let supa = null;
@@ -257,15 +284,20 @@ async function upsertCallRow(row) {
       ({ data, error } = await supa.from('calls').upsert(toCols(row), { onConflict: 'call_sid' }).select('call_sid'));
       if (error) console.warn('[db] upsertCallRow supa error', error.message || error);
     } catch (e) { console.warn('[db] upsertCallRow supa exception', e && e.message ? e.message : e); }
+    persistCallRecordLocal(row);
     return;
   }
   // Fallback to PG pool
-  if (!dbPool) return;
+  if (!dbPool) {
+    persistCallRecordLocal(row);
+    return;
+  }
   try {
     const up = await dbQuery(`update public.calls set timestamp=coalesce($2,timestamp), direction=coalesce($3,direction), status=coalesce($4,status), from_number=coalesce($5,from_number), to_number=coalesce($6,to_number), duration_sec=coalesce($7,duration_sec), agent=coalesce($8,agent), answered_by=coalesce($9,answered_by), recording_sid=coalesce($10,recording_sid), recording_url=coalesce($11,recording_url), meta=coalesce($12,meta), updated_at=now() where call_sid=$1`, [row.callSid, row.timestamp||null, row.direction||null, row.status||null, row.from||null, row.to||null, typeof row.durationSec==='number'?row.durationSec:null, row.agent||null, row.answeredBy||null, row.recordingSid||null, row.recordingUrl||null, row.meta?JSON.stringify(row.meta):null]);
     if (up && up.rowCount > 0) return;
     if (!row.direction) return;
     await dbQuery(`insert into public.calls (timestamp,direction,status,from_number,to_number,duration_sec,agent,answered_by,call_sid,recording_sid,recording_url,meta) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, [row.timestamp||new Date(), row.direction, row.status||null, row.from||null, row.to||null, typeof row.durationSec==='number'?row.durationSec:null, row.agent||null, row.answeredBy||null, row.callSid, row.recordingSid||null, row.recordingUrl||null, row.meta?JSON.stringify(row.meta):null]);
+    persistCallRecordLocal(row);
   } catch (e) { console.warn('[db] upsertCallRow pg error', e && e.message ? e.message : e); }
 }
 
@@ -302,6 +334,35 @@ function pushRecent(rec) {
     io.emit('recents:update', recents);
   } catch (e) {
     console.warn('[recents] push error', e);
+  }
+}
+
+function persistCallRecordLocal(row) {
+  try {
+    if (!row || !row.callSid) return;
+    const normalized = {
+      timestamp: row.timestamp ? new Date(row.timestamp).toISOString() : new Date().toISOString(),
+      direction: row.direction || null,
+      status: row.status || null,
+      from: row.from || null,
+      to: row.to || null,
+      durationSec: typeof row.durationSec === 'number' ? row.durationSec : null,
+      agent: row.agent || null,
+      answeredBy: row.answeredBy || null,
+      callSid: row.callSid,
+      recordingSid: row.recordingSid || null,
+      recordingUrl: row.recordingUrl || null,
+      meta: row.meta || null,
+    };
+    const idx = callRecords.findIndex((r) => r.callSid === row.callSid);
+    if (idx >= 0) {
+      callRecords[idx] = { ...callRecords[idx], ...normalized };
+    } else {
+      callRecords.push(normalized);
+    }
+    saveCallRecords(callRecords);
+  } catch (e) {
+    console.warn('[calls] persist local error', e && e.message ? e.message : e);
   }
 }
 
@@ -1131,6 +1192,44 @@ app.get('/reports/calls', requireAuth, async (req, res) => {
 
     // Fallback to in-memory when DB not configured
     const rows = [];
+    const seen = new Set();
+    try {
+      for (const rec of callRecords) {
+        if (!rec || !rec.callSid) continue;
+        const ts = rec.timestamp ? new Date(rec.timestamp) : null;
+        const date = ts ? ts.toISOString().slice(0,10) : null;
+        const time = ts ? ts.toISOString().slice(11,19) : null;
+        const dirVal = rec.direction || null;
+        const statusVal = rec.status || null;
+        const fromVal = rec.from || null;
+        const toVal = rec.to || null;
+        if (startQ && ts && ts < startQ) continue;
+        if (endQ && ts && ts > endQ) continue;
+        if (dirQ && String(dirVal || '').toLowerCase() !== dirQ) continue;
+        if (statusQ && String(statusVal || '').toLowerCase() !== statusQ) continue;
+        if (q) {
+          const fStr = String(fromVal || '').toLowerCase();
+          const tStr = String(toVal || '').toLowerCase();
+          if (!fStr.includes(q) && !tStr.includes(q)) continue;
+        }
+        rows.push({
+          timestamp: rec.timestamp || null,
+          date,
+          time,
+          from: fromVal,
+          to: toVal,
+          type: dirVal,
+          status: statusVal,
+          agent: rec.agent || null,
+          answeredBy: rec.answeredBy || null,
+          durationSec: typeof rec.durationSec === 'number' ? rec.durationSec : null,
+          callSid: rec.callSid,
+        });
+        seen.add(rec.callSid);
+      }
+    } catch (e) {
+      console.warn('[reports] local records error', e && e.message ? e.message : e);
+    }
     for (const conv of conversations.values()) {
       for (const ev of (conv.events || [])) {
         if (ev && ev.type === 'call') {
@@ -1143,6 +1242,8 @@ app.get('/reports/calls', requireAuth, async (req, res) => {
           const from = ev.from || '';
           const to = ev.to || '';
           if (q && !String(from).toLowerCase().includes(q) && !String(to).toLowerCase().includes(q)) continue;
+          const sidKey = ev.callSid || `${from}-${to}-${ev.timestamp || ''}`;
+          if (ev.callSid && seen.has(ev.callSid)) continue;
           rows.push({
             timestamp: ev.timestamp || null,
             date: ts ? ts.toISOString().slice(0, 10) : null,
@@ -1154,8 +1255,9 @@ app.get('/reports/calls', requireAuth, async (req, res) => {
             agent: ev.agent || null,
             answeredBy: ev.answeredBy || null,
             durationSec: typeof ev.durationSec === 'number' ? ev.durationSec : null,
-            callSid: ev.callSid || null,
+            callSid: ev.callSid || sidKey,
           });
+          if (ev.callSid) seen.add(ev.callSid);
         }
       }
     }
