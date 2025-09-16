@@ -255,7 +255,7 @@ async function seedAdminPasswordIfNeeded() {
     }
   } catch (e) { console.warn('[auth] seed admin password error', e && e.message ? e.message : e); }
 }
-if (dbPool || supa) { seedAdminPasswordIfNeeded(); }
+// seedAdminPasswordIfNeeded is invoked once initialization promises resolve in startServer()
 
 async function upsertCallRow(row) {
   if (!row.callSid) return;
@@ -440,8 +440,8 @@ async function summarizeConversationsDB() {
     // Pull recent window from both messages and calls, then fold in memory
     const sinceIso = new Date(Date.now() - 14*24*3600*1000).toISOString(); // last 14 days
     const [mRes, cRes] = await Promise.all([
-      supa.from('messages').select('timestamp, from_number, to_number, body, direction, agent').gte('timestamp', sinceIso).order('timestamp', { ascending: false }).limit(2000),
-      supa.from('calls').select('timestamp, from_number, to_number, status, direction').gte('timestamp', sinceIso).order('timestamp', { ascending: false }).limit(2000),
+      supa.from('messages').select('timestamp, from_number, to_number, body, direction, agent, username').gte('timestamp', sinceIso).order('timestamp', { ascending: false }).limit(2000),
+      supa.from('calls').select('timestamp, from_number, to_number, status, direction, agent, answered_by, agent_username, answered_by_username, answered_username, username').gte('timestamp', sinceIso).order('timestamp', { ascending: false }).limit(2000),
     ]);
     const list = new Map();
     function touch(number, ev){
@@ -459,13 +459,16 @@ async function summarizeConversationsDB() {
     if (!mRes.error && Array.isArray(mRes.data)){
       for (const m of mRes.data){
         const other = (m.direction==='outbound') ? (m.to_number||'') : (m.from_number||'');
-        touch(normalizeNumber(other), { type:'sms', direction:m.direction, body:m.body, timestamp:m.timestamp, agent: m.agent || null });
+        const agentName = m.agent || m.username || null;
+        touch(normalizeNumber(other), { type:'sms', direction:m.direction, body:m.body, timestamp:m.timestamp, agent: agentName });
       }
     }
     if (!cRes.error && Array.isArray(cRes.data)){
       for (const c of cRes.data){
         const other = (c.direction==='outbound') ? (c.to_number||'') : (c.from_number||'');
-        touch(normalizeNumber(other), { type:'call', direction:c.direction, status:c.status, timestamp:c.timestamp });
+        const agentName = c.agent || c.agent_username || c.username || null;
+        const answeredName = c.answered_by || c.answered_by_username || c.answered_username || null;
+        touch(normalizeNumber(other), { type:'call', direction:c.direction, status:c.status, timestamp:c.timestamp, agent: agentName, answeredBy: answeredName });
       }
     }
     return Array.from(list.values()).sort((a,b)=> (b.lastAt||'').localeCompare(a.lastAt||''));
@@ -1110,19 +1113,53 @@ app.get('/conversations/:number', async (req, res) => {
   try {
     const num = normalizeNumber(req.params.number);
     if (supa) {
-      const [mRes, cRes] = await Promise.all([
-        supa.from('messages').select('timestamp, from_number, to_number, body, direction, agent').or(`from_number.eq.${num},to_number.eq.${num}`).order('timestamp',{ ascending:true }).limit(2000),
-        supa.from('calls').select('timestamp, from_number, to_number, status, direction, duration_sec, recording_sid, recording_url, call_sid, agent, answered_by').or(`from_number.eq.${num},to_number.eq.${num}`).order('timestamp',{ ascending:true }).limit(2000),
+      const messageQuery = supa
+        .from('messages')
+        .select('timestamp, from_number, to_number, body, direction, agent, username')
+        .or(`from_number.eq.${num},to_number.eq.${num}`)
+        .order('timestamp', { ascending: true })
+        .limit(2000);
+      const callSelect = 'timestamp, from_number, to_number, status, direction, duration_sec, recording_sid, recording_url, call_sid, agent, answered_by, agent_username, answered_by_username, answered_username, username';
+      let [mRes, cRes] = await Promise.all([
+        messageQuery,
+        supa
+          .from('calls')
+          .select(callSelect)
+          .or(`from_number.eq.${num},to_number.eq.${num}`)
+          .order('timestamp', { ascending: true })
+          .limit(2000),
       ]);
+
+      if (mRes.error && mRes.error.message && /column/i.test(mRes.error.message || '')) {
+        console.warn('[conv] messages select fallback', mRes.error.message);
+        mRes = await supa
+          .from('messages')
+          .select('timestamp, from_number, to_number, body, direction, agent')
+          .or(`from_number.eq.${num},to_number.eq.${num}`)
+          .order('timestamp', { ascending: true })
+          .limit(2000);
+      }
+      if (cRes.error && cRes.error.message && /column/i.test(cRes.error.message || '')) {
+        console.warn('[conv] calls select fallback', cRes.error.message);
+        cRes = await supa
+          .from('calls')
+          .select('timestamp, from_number, to_number, status, direction, duration_sec, recording_sid, recording_url, call_sid, agent, answered_by')
+          .or(`from_number.eq.${num},to_number.eq.${num}`)
+          .order('timestamp', { ascending: true })
+          .limit(2000);
+      }
       const events = [];
       if (!mRes.error && Array.isArray(mRes.data)){
         for (const m of mRes.data){
-          events.push({ type:'sms', timestamp: m.timestamp, direction: (normalizeNumber(m.from_number)===num ? 'inbound' : 'outbound'), body: m.body, from: normalizeNumber(m.from_number||''), to: normalizeNumber(m.to_number||''), agent: m.agent || null });
+          const agentName = m.agent || m.username || null;
+          events.push({ type:'sms', timestamp: m.timestamp, direction: (normalizeNumber(m.from_number)===num ? 'inbound' : 'outbound'), body: m.body, from: normalizeNumber(m.from_number||''), to: normalizeNumber(m.to_number||''), agent: agentName });
         }
       }
       if (!cRes.error && Array.isArray(cRes.data)){
         for (const c of cRes.data){
-          events.push({ type:'call', timestamp: c.timestamp, direction: (normalizeNumber(c.from_number)===num ? 'inbound' : 'outbound'), status: c.status, durationSec: c.duration_sec||null, from: normalizeNumber(c.from_number||''), to: normalizeNumber(c.to_number||''), recordingSid: c.recording_sid||null, recordingUrl: c.recording_url||null, callSid: c.call_sid||null, agent: c.agent || null, answeredBy: c.answered_by || null });
+          const agentName = c.agent || c.agent_username || c.username || null;
+          const answeredName = c.answered_by || c.answered_by_username || c.answered_username || null;
+          events.push({ type:'call', timestamp: c.timestamp, direction: (normalizeNumber(c.from_number)===num ? 'inbound' : 'outbound'), status: c.status, durationSec: c.duration_sec||null, from: normalizeNumber(c.from_number||''), to: normalizeNumber(c.to_number||''), recordingSid: c.recording_sid||null, recordingUrl: c.recording_url||null, callSid: c.call_sid||null, agent: agentName, answeredBy: answeredName });
         }
       }
       events.sort((a,b)=> String(a.timestamp||'').localeCompare(String(b.timestamp||'')));
