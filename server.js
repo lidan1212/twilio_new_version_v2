@@ -51,6 +51,16 @@ const callSidIndex = new Map(); // child DialCallSid -> { number, event }
 const callTargetBySid = new Map(); // callSid (parent or child) -> normalized destination number
 const parentSidIndex = new Map(); // parent CallSid -> { number, event }
 
+const DEFAULT_COUNTRY_CODE = (process.env.DEFAULT_COUNTRY_CODE || '1').replace(/[^\d]/g, '');
+
+function toDigits(value) {
+  if (!value) return '';
+  let digits = String(value).replace(/[^\d]/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('011')) digits = digits.slice(3);
+  return digits;
+}
+
 // Recording config (default ON). Set RECORD_ALL_CALLS=false to disable.
 const RECORD_ALL_CALLS = String(process.env.RECORD_ALL_CALLS || 'true').toLowerCase() !== 'false';
 const DEFAULT_AGENT_IDENTITY = process.env.DEFAULT_AGENT_IDENTITY || 'admin';
@@ -295,29 +305,58 @@ function pushRecent(rec) {
   }
 }
 
+function ensureCountryCode(digits) {
+  if (!digits) return '';
+  const cc = DEFAULT_COUNTRY_CODE;
+  if (cc) {
+    if (digits.length === 10) return cc + digits;
+    if (digits.length === cc.length + 11 && digits.startsWith('0' + cc)) return digits.slice(1);
+    if (digits.length === cc.length + 10 && digits.startsWith(cc)) return digits;
+  }
+  return digits;
+}
+
 function normalizeNumber(n) {
   if (!n) return '';
   const s = String(n).trim();
   if (s.startsWith('client:')) return s; // keep identities
-  const digits = s.replace(/[^\d]/g, '');
-  return digits.startsWith('+' ) ? digits : ('+' + digits);
+  let digits = toDigits(s);
+  if (!digits) return '';
+  if (digits.length === 11 && digits.startsWith('1') && DEFAULT_COUNTRY_CODE === '1') {
+    // already E.164 for US
+  } else {
+    digits = ensureCountryCode(digits);
+  }
+  if (!digits) return '';
+  return '+' + digits;
 }
 
 function normalizeIfPhone(n) {
   if (!n) return null;
   const s = String(n).trim();
   if (s.startsWith('client:')) return null;
-  const digits = s.replace(/[^\d]/g, '');
-  if (!digits) return null;
-  return digits.startsWith('+') ? digits : ('+' + digits);
+  const normalized = normalizeNumber(s);
+  return normalized && !normalized.startsWith('client:') ? normalized : null;
 }
 
 function getConversation(number) {
   const key = normalizeNumber(number);
-  if (!conversations.has(key)) {
-    conversations.set(key, { number: key, events: [] });
+  if (key && conversations.has(key)) return conversations.get(key);
+  if (key) {
+    for (const [existingKey, conv] of conversations.entries()) {
+      if (normalizeNumber(existingKey) === key) {
+        if (existingKey !== key) {
+          conversations.delete(existingKey);
+          conv.number = key;
+          conversations.set(key, conv);
+        }
+        return conv;
+      }
+    }
   }
-  return conversations.get(key);
+  const conv = { number: key || number, events: [] };
+  if (key) conversations.set(key, conv);
+  return conv;
 }
 
 function addEvent(number, event) {
