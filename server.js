@@ -326,6 +326,27 @@ function appendLog(level, tag, data) {
   return entry;
 }
 
+const APP_LOG_MAX = 2000;
+let appLogs = [];
+function addAppLog(level, source, message, data) {
+  try {
+    const entry = {
+      ts: new Date().toISOString(),
+      level,
+      source,
+      message,
+      data,
+    };
+    appLogs.push(entry);
+    if (appLogs.length > APP_LOG_MAX) appLogs = appLogs.slice(-APP_LOG_MAX);
+    try { io.emit('logs:new', entry); } catch (_) {}
+    return entry;
+  } catch (e) {
+    console.warn('[app-log] failed', e && e.message ? e.message : e);
+    return null;
+  }
+}
+
 // In-memory call log (for simplicity)
 const callLog = [];
 
@@ -441,6 +462,7 @@ function addEvent(number, event) {
   if (record.callSid) {
     callSidIndex.set(record.callSid, { number: conv.number, event: record });
   }
+  addAppLog('info', 'conversation', 'event-added', { number: conv.number, eventType: event && event.type, direction: event && event.direction, status: event && event.status });
   return record;
 }
 
@@ -537,9 +559,11 @@ async function emitConversations() {
 app.use((req, res, next) => {
   const start = Date.now();
   console.log(`[REQ] ${req.method} ${req.url}`);
+  addAppLog('info','http',`request ${req.method} ${req.url}`, { method: req.method, url: req.url, ip: req.ip });
   res.on('finish', () => {
     const ms = Date.now() - start;
     console.log(`[RES] ${req.method} ${req.url} -> ${res.statusCode} (${ms}ms)`);
+    addAppLog('info','http',`response ${req.method} ${req.url}`, { method: req.method, url: req.url, status: res.statusCode, durationMs: ms });
   });
   next();
 });
@@ -551,6 +575,8 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+app.use((req,res,next)=>{ try { if (req.path === '/app-logs.html' && !req.user) { return res.redirect('/login.html'); } } catch(_){} next(); });
 
 app.use(express.static('public')); // Serve static files from 'public' folder
 app.use(express.urlencoded({ extended: false }));
@@ -618,6 +644,7 @@ app.get('/admin-users.js', (req,res)=> res.sendFile(path.join(__dirname,'public'
 // Login static
 app.get('/login', (req,res)=> res.sendFile(path.join(__dirname,'public','login.html')));
 app.get('/login.html', (req,res)=> res.sendFile(path.join(__dirname,'public','login.html')));
+app.get('/app-logs.html', (req,res)=>{ if(!req.user) return res.redirect('/login.html'); res.sendFile(path.join(__dirname,'public','app-logs.html')); });
 // Logs viewer assets
 app.get('/logs', (req,res)=> res.sendFile(path.join(__dirname,'logs.html')));
 app.get('/logs.css', (req,res)=> res.sendFile(path.join(__dirname,'logs.css')));
@@ -657,6 +684,10 @@ app.get('/debug/db', async (req, res) => {
   } catch (e) {
     return res.status(500).json({ ok:false, error: e && e.message ? e.message : String(e) });
   }
+});
+
+app.get('/debug/app-logs/data', requireAuth, (req, res) => {
+  res.json({ logs: appLogs });
 });
 
 // One-time admin bootstrap endpoint: requires token=ADMIN_DEFAULT_PASSWORD
@@ -712,9 +743,11 @@ app.get('/token', async (req, res) => {
       .map(n => ({ number: n, name: meta[n] || '' }));
 
     console.log('[TOKEN] Generated for identity:', identity, 'appSid:', process.env.TWIML_APP_SID);
+    addAppLog('info','token','generated',{ identity, appSid: process.env.TWIML_APP_SID, fromCount: fromNumbers.length });
     res.json({ token: jwt, identity, appSid: process.env.TWIML_APP_SID, fromNumbers });
   } catch (err) {
     console.error('Error creating token:', err && err.stack ? err.stack : err);
+    addAppLog('error','token','generation failed', err && err.message ? err.message : err);
     res.status(500).json({ error: 'Token generation failed', detail: String(err && err.message ? err.message : err) });
   }
 });
@@ -726,6 +759,7 @@ async function handleVoice(req, res) {
   const response = new twiml.VoiceResponse();
   const to = (req.body && req.body.To ? String(req.body.To) : '').trim();
   console.log('[voice] Incoming TwiML App request. Body:', req.body);
+  addAppLog('info','voice','twiml request',{ to, from, direction: req.body && req.body.Direction, parentCallSid: req.body && req.body.CallSid });
 
   // Record parent call SID by identity for force-hangup fallback
   const from = req.body && req.body.From ? String(req.body.From) : '';
@@ -845,6 +879,7 @@ async function handleVoice(req, res) {
 
   res.type('text/xml');
   res.send(response.toString());
+  addAppLog('info','voice','twiml response sent',{ to, from, parentCallSid, direction: agentParam ? 'outbound' : 'inbound' });
 }
 
 // Primary voice endpoint
@@ -873,6 +908,7 @@ function handleCallStatus(req, res) {
     if (childSid && normalizeIfPhone(postedTo)) callTargetBySid.set(childSid, normalizeIfPhone(postedTo));
 
     console.log('[call-status]', { postedTo, resolvedNumber: number, status, childSid, parentSid, durationSec });
+    addAppLog('info','call-status','update',{ postedTo, resolvedNumber: number, status, childSid, parentSid, durationSec });
 
     if (number) {
       let entry = (childSid && callSidIndex.get(childSid)) || (parentSid && parentSidIndex.get(parentSid)) || null;
@@ -947,6 +983,7 @@ function handleCallStatus(req, res) {
     }
   } catch (e) {
     console.warn('[call-status] error', e);
+    addAppLog('error','call-status','handler error', e && e.message ? e.message : e);
   }
   res.type('text/plain').send('OK');
 }
@@ -956,7 +993,10 @@ app.get('/call-status', handleCallStatus);
 // Messaging: send SMS
 app.post('/messages/send', async (req, res) => {
   try {
-    if (!restClient) return res.status(500).json({ error: 'Twilio REST not initialized' });
+    if (!restClient) {
+      addAppLog('error','messages','rest client missing',{});
+      return res.status(500).json({ error: 'Twilio REST not initialized' });
+    }
     const to = (req.body && req.body.to) ? req.body.to : '';
     const body = String((req.body && req.body.body) || '').slice(0, 1600);
     if (!to || !body) return res.status(400).json({ error: 'Missing to or body' });
@@ -974,6 +1014,7 @@ app.post('/messages/send', async (req, res) => {
     }
     const msg = await restClient.messages.create(opts);
     addEvent(to, { type: 'sms', direction: 'outbound', body, sid: msg.sid, from: opts.from || 'MSID', to: normalizeNumber(to), agent: agentUser || undefined });
+    addAppLog('info','messages','outbound send',{ to, from: opts.from || null, agent: agentUser || null, sid: msg.sid, status: msg && msg.status });
     emitConversations();
     // Persist to Supabase (if configured)
     try {
@@ -995,6 +1036,7 @@ app.post('/messages/send', async (req, res) => {
     res.json({ ok: true, sid: msg.sid });
   } catch (e) {
     console.error('[messages/send] error', e);
+    addAppLog('error','messages','send error', e && e.message ? e.message : e);
     res.status(500).json({ error: e && e.message ? e.message : String(e) });
   }
 });
@@ -1007,6 +1049,7 @@ app.post('/sms/incoming', async (req, res) => {
     if (from) {
       addEvent(from, { type: 'sms', direction: 'inbound', body, from: normalizeNumber(from), to: normalizeNumber(req.body.To || '') });
       emitConversations();
+      addAppLog('info','messages','inbound receive',{ from: normalizeNumber(from), to: normalizeNumber(req.body && req.body.To || ''), bodyLength: body.length });
     }
     // Persist inbound message
     try {
@@ -1031,6 +1074,7 @@ app.post('/sms/incoming', async (req, res) => {
     res.type('text/xml').send(r.toString());
   } catch (e) {
     console.error('[sms/incoming] error', e);
+    addAppLog('error','messages','inbound error', e && e.message ? e.message : e);
     res.type('text/plain').send('OK');
   }
 });
@@ -1045,6 +1089,7 @@ function handleRecordingStatus(req, res) {
     const durationSec = parseInt(src.RecordingDuration || '0', 10) || undefined;
     const recStatus = (src.RecordingStatus || '').toLowerCase();
     console.log('[recording-status]', { callSid, recordingSid, recordingUrl, durationSec, recStatus });
+    addAppLog('info','recording','status',{ callSid, recordingSid, durationSec, recStatus });
     let entry = callSidIndex.get(callSid) || parentSidIndex.get(callSid);
     if (!entry) {
       // Try to resolve the number via REST as a fallback
@@ -1093,6 +1138,7 @@ function handleRecordingStatus(req, res) {
     }
   } catch (e) {
     console.warn('[recording-status] error', e);
+    addAppLog('error','recording','handler error', e && e.message ? e.message : e);
   }
   res.type('text/plain').send('OK');
 }
@@ -1563,12 +1609,15 @@ app.post('/hangup', async (req, res) => {
       return res.status(400).json({ error: 'No callSid found. Provide callSid or a known identity.' });
     }
     console.log('[hangup] Completing call', sid, 'requested by', identity || 'N/A');
+    addAppLog('info','hangup','force hangup request',{ sid, identity });
     const call = await restClient.calls(sid).update({ status: 'completed' });
     // Best-effort cleanup
     if (identity) activeCallsByIdentity.delete(identity);
+    addAppLog('info','hangup','force hangup success',{ sid: call.sid, status: call.status });
     return res.json({ ok: true, sid: call.sid, status: call.status });
   } catch (e) {
     console.error('[hangup] Error force-ending call:', e && e.message ? e.message : e);
+    addAppLog('error','hangup','force hangup error', e && e.message ? e.message : e);
     return res.status(500).json({ error: 'Failed to hang up call', detail: e && e.message ? e.message : String(e) });
   }
 });
@@ -1576,11 +1625,28 @@ app.post('/hangup', async (req, res) => {
 // Real-time updates with Socket.io
 io.on('connection', async (socket) => {
   console.log('A user connected');
+  addAppLog('info','socket','client connected',{ socketId: socket.id, ip: socket.handshake && socket.handshake.address });
   socket.emit('update-log', callLog); // Send current log to the new user
-  const list = await summarizeConversations();
-  socket.emit('conversations:all', list);
-  socket.on('disconnect', () => {
+  try {
+    const list = await summarizeConversations();
+    socket.emit('conversations:all', list);
+  } catch (e) {
+    addAppLog('error','socket','summarize conversations failed', e && e.message ? e.message : e);
+  }
+  try { socket.emit('logs:init', appLogs); } catch (_) {}
+  socket.on('client:log', (entry) => {
+    try {
+      if (!entry) return;
+      const level = entry.level || 'info';
+      const message = entry.event || entry.message || 'client-log';
+      addAppLog(level, 'client', message, entry.detail || entry);
+    } catch (e) {
+      console.warn('[socket] client log error', e && e.message ? e.message : e);
+    }
+  });
+  socket.on('disconnect', (reason) => {
     console.log('User disconnected');
+    addAppLog('info','socket','client disconnected',{ socketId: socket.id, reason });
   });
 });
 
@@ -1653,10 +1719,13 @@ async function startServer() {
       }
     } catch (e) {
       console.warn('[auth] seed admin password deferred error', e && e.message ? e.message : e);
+      addAppLog('warn','startup','seed admin password error', e && e.message ? e.message : e);
     }
     server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+    addAppLog('info','startup','server listening', { port: PORT, supa: !!supa, dbPool: !!dbPool });
   } catch (e) {
     console.error('[startServer] fatal init error', e && e.message ? e.message : e);
+    addAppLog('error','startup','fatal init error', e && e.message ? e.message : e);
     process.exit(1);
   }
 }

@@ -50,8 +50,41 @@ let modalMinimized = true; // start minimized to avoid blocking UI
 let callStartTs = null;
 let callTimer = null;
 let lastEndedCall = { peer: '', duration: '', timestamp: '', wasActive: false, phase: '' };
-let lastEndedCall = { peer: '', duration: '', timestamp: '', wasActive: false, phase: '' };
 let callPeer = null; // who we are on a call with (for flyout status)
+
+const clientLogQueue = [];
+function logClient(event, detail = {}, level = 'info'){
+  try { console.log('[client-log]', event, detail); } catch(_){ }
+  const entry = {
+    ts: new Date().toISOString(),
+    event,
+    detail,
+    level,
+  };
+  if (clientLogQueue.length > 500) clientLogQueue.shift();
+  clientLogQueue.push(entry);
+  flushClientLogs();
+}
+
+function flushClientLogs(){
+  try {
+    if (socket && socket.connected && clientLogQueue.length){
+      while (clientLogQueue.length){
+        const entry = clientLogQueue.shift();
+        try { socket.emit('client:log', entry); } catch(_){ }
+      }
+    }
+  } catch(_){ }
+}
+
+window.addEventListener('error', (ev) => {
+  logClient('window:error', { message: ev.message, filename: ev.filename, lineno: ev.lineno, stack: ev.error && ev.error.stack }, 'error');
+});
+
+window.addEventListener('unhandledrejection', (ev) => {
+  const reason = ev.reason || {};
+  logClient('unhandledrejection', { message: reason.message || String(reason), stack: reason.stack || null }, 'error');
+});
 
 function startCallTimer(){
   try{
@@ -84,9 +117,18 @@ function hideCallModal(){ if(callModalOverlay) callModalOverlay.classList.add('h
   function hideMinimized(){ const el=document.getElementById('call-minimized'); if(!el) return; el.classList.add('hidden'); }
 
 // Socket setup
-async function setupSocket(){ try{ if(typeof io==='undefined') await loadScript('/socket.io/socket.io.js'); if(typeof io!=='undefined'){ socket=io(); socket.on('conversations:all',(list)=>{ conversations=list||[]; renderConversationList(); if(selectedNumber && !conversations.find(c=>c.number===selectedNumber)){ selectedNumber=null; if(selectedNumberEl) selectedNumberEl.textContent='Select a conversation'; if(threadEl) threadEl.innerHTML=''; } if(selectedNumber) selectConversation(selectedNumber); });
+async function setupSocket(){
+  try{
+    if(typeof io==='undefined') await loadScript('/socket.io/socket.io.js');
+    if(typeof io!=='undefined'){
+      logClient('socket:init');
+      socket=io();
+      socket.on('connect', ()=>{ logClient('socket:connect',{ id: socket.id }); flushClientLogs(); });
+      socket.on('disconnect', (reason)=>{ logClient('socket:disconnect',{ reason }); });
+      socket.on('connect_error', (err)=>{ logClient('socket:connect_error',{ message: err && err.message ? err.message : err }, 'error'); });
+      socket.on('conversations:all',(list)=>{ conversations=list||[]; renderConversationList(); if(selectedNumber && !conversations.find(c=>c.number===selectedNumber)){ selectedNumber=null; if(selectedNumberEl) selectedNumberEl.textContent='Select a conversation'; if(threadEl) threadEl.innerHTML=''; } if(selectedNumber) selectConversation(selectedNumber); });
       socket.on('inbound:ring',(e)=>{
-        // Ensure a visible queue item (placeholder) while Twilio connection establishes
+        logClient('socket:inbound-ring', e);
         let found = false;
         for (const item of incomingQueue) {
           if (e.callSid && item.callSid === e.callSid) {
@@ -103,13 +145,14 @@ async function setupSocket(){ try{ if(typeof io==='undefined') await loadScript(
         try {
           if (!payload || !payload.status) return;
           const status = String(payload.status || '').toLowerCase();
+          logClient('socket:call-status',{ status, payload });
           const endStates = ['completed','disconnected','canceled','failed','busy','no-answer'];
           const currentSid = activeConnection && activeConnection.parameters && (activeConnection.parameters.CallSid || activeConnection.parameters.callSid);
           if (currentSid && payload.callSid && currentSid !== payload.callSid) return;
 
           if (status === 'ringing') {
             callPhase = 'Ringing';
-            try { renderDialerState(); } catch(_){}
+            try { renderDialerState(); } catch(_){ }
             renderCallModal();
             return;
           }
@@ -119,7 +162,7 @@ async function setupSocket(){ try{ if(typeof io==='undefined') await loadScript(
               callStartTs = Date.now();
               startCallTimer();
             }
-            try { renderDialerState(); } catch(_){}
+            try { renderDialerState(); } catch(_){ }
             renderCallModal();
             return;
           }
@@ -138,31 +181,72 @@ async function setupSocket(){ try{ if(typeof io==='undefined') await loadScript(
             isMuted = false;
             lastEndedCall = { peer: prevPeer, duration: prevDuration, timestamp: new Date().toISOString(), wasActive, phase: status };
             callStartTs = null;
-            try { callPeer = null; } catch(_){}
-            try { renderDialerState(); } catch(_){}
+            try { callPeer = null; } catch(_){ }
+            try { renderDialerState(); } catch(_){ }
             renderCallModal();
             setTimeout(()=>{ if(!callActive){ callPhase='Idle'; try{ renderDialerState(); }catch(_){ } } }, 3000);
           }
         } catch (err) {
           console.warn('call-status:update handler error', err);
+          logClient('socket:call-status-error',{ error: err && err.message ? err.message : err }, 'error');
         }
       });
-    } }catch(e){ console.warn('socket setup failed',e);} }
+    }
+  } catch(e){
+    console.warn('socket setup failed',e);
+    logClient('socket:init-failed',{ error: e && e.message ? e.message : e }, 'error');
+  }
+}
 
 // Token + Device
-async function fetchToken(){ try{ statusDiv.textContent='Fetching token…'; let qs=''; try{ const a=(typeof AGENT_ID!=='undefined'&&AGENT_ID)||null; if(a) qs='?agent='+encodeURIComponent(a); }catch(_){} const res=await fetch('/token'+qs); const raw=await res.text(); console.log('[client] /token status:',res.status,'body:',raw); const data=JSON.parse(raw); if(!res.ok) throw new Error(`HTTP ${res.status}: ${(data && (data.error||data.detail))||raw}`); if(!data||!data.token) throw new Error('No token in response'); cachedToken=data; currentIdentity=data.identity||currentIdentity; if(fromSelect && Array.isArray(data.fromNumbers)){ fromSelect.innerHTML=''; data.fromNumbers.forEach(entry=>{ const num=typeof entry==='string'?entry:(entry.number||''); const name=typeof entry==='string'?'':(entry.name||''); const opt=document.createElement('option'); opt.value=num; opt.textContent = name?`${name} (${num})`:num; fromSelect.appendChild(opt); }); } return data; }catch(e){ console.error('[client] fetchToken error:',e); statusDiv.textContent='Could not fetch token: '+(e.message||e); throw e; } }
+async function fetchToken(){
+  try{
+    logClient('fetchToken:start');
+    statusDiv.textContent='Fetching token…';
+    let qs='';
+    try{ const a=(typeof AGENT_ID!=='undefined'&&AGENT_ID)||null; if(a) qs='?agent='+encodeURIComponent(a); }catch(_){}
+    const res=await fetch('/token'+qs);
+    const raw=await res.text();
+    console.log('[client] /token status:',res.status,'body:',raw);
+    const data=JSON.parse(raw);
+    if(!res.ok) throw new Error(`HTTP ${res.status}: ${(data && (data.error||data.detail))||raw}`);
+    if(!data||!data.token) throw new Error('No token in response');
+    cachedToken=data;
+    currentIdentity=data.identity||currentIdentity;
+    if(fromSelect && Array.isArray(data.fromNumbers)){
+      fromSelect.innerHTML='';
+      data.fromNumbers.forEach(entry=>{
+        const num=typeof entry==='string'?entry:(entry.number||'');
+        const name=typeof entry==='string'?'':(entry.name||'');
+        const opt=document.createElement('option');
+        opt.value=num;
+        opt.textContent = name?`${name} (${num})`:num;
+        fromSelect.appendChild(opt);
+      });
+    }
+    logClient('fetchToken:success',{ identity: data.identity, fromNumbers: data.fromNumbers && data.fromNumbers.length });
+    return data;
+  }catch(e){
+    console.error('[client] fetchToken error:',e);
+    logClient('fetchToken:error',{ error: e && e.message ? e.message : e }, 'error');
+    statusDiv.textContent='Could not fetch token: '+(e.message||e);
+    throw e;
+  }
+}
 
 async function initializeDevice(){
   try {
+    logClient('device:init');
     if(!cachedToken) await fetchToken();
     if(typeof Twilio==='undefined') throw new Error('Twilio SDK failed to load');
     device=new Twilio.Device(cachedToken.token,{ codecPreferences:['opus','pcmu'], logLevel:'debug', allowIncomingWhileBusy: true });
 
-    device.on('registered',()=>{ statusDiv.textContent='Ready to make calls'; callBtn.disabled=false; callPhase='Idle'; try{ renderDialerState(); }catch(_){} });
-    device.on('unregistered',()=>{ statusDiv.textContent='Device unregistered'; callBtn.disabled=true; hangupBtn.disabled=true; callPhase='Disconnected'; try{ renderDialerState(); }catch(_){} });
-    device.on('error',(e)=>{ console.error('Twilio.Device Error:',e); statusDiv.textContent='Error: '+(e&&e.message?e.message:String(e)); try { if (typeof window._finishCall === 'function') window._finishCall(activeConnection || null); } catch(_){} });
+    device.on('registered',()=>{ logClient('device:registered'); statusDiv.textContent='Ready to make calls'; callBtn.disabled=false; callPhase='Idle'; try{ renderDialerState(); }catch(_){} });
+    device.on('unregistered',()=>{ logClient('device:unregistered'); statusDiv.textContent='Device unregistered'; callBtn.disabled=true; hangupBtn.disabled=true; callPhase='Disconnected'; try{ renderDialerState(); }catch(_){} });
+    device.on('error',(e)=>{ console.error('Twilio.Device Error:',e); logClient('device:error',{ message: e && e.message ? e.message : e }, 'error'); statusDiv.textContent='Error: '+(e&&e.message?e.message:String(e)); try { if (typeof window._finishCall === 'function') window._finishCall(activeConnection || null); } catch(_){} });
 
     device.on('incoming',(connection)=>{
+      logClient('device:incoming',{ from: connection.parameters && (connection.parameters.From||connection.parameters.Caller), to: connection.parameters && (connection.parameters.To||connection.parameters.Called), callSid: connection.parameters && connection.parameters.CallSid });
       const from=(connection.parameters && (connection.parameters.From||connection.parameters.Caller))||'Unknown';
       const toNum=(connection.parameters && (connection.parameters.To||connection.parameters.Called))||'';
       const callSid=connection.parameters && connection.parameters.CallSid;
@@ -202,6 +286,7 @@ async function initializeDevice(){
     });
 
     const finishCall = (conn=null) => {
+      logClient('call:finish',{ wasActive: callActive, phase: callPhase, peer: callPeer, duration: callStartTs ? formatDuration(Date.now()-callStartTs) : '' });
       const wasActive = callActive;
       const prevPhase = callPhase;
       const prevPeer = callPeer;
@@ -225,6 +310,7 @@ async function initializeDevice(){
     try { window._finishCall = finishCall; } catch(_){}
 
     device.on('connect',(connection)=>{
+      logClient('call:connect',{ callSid: connection && connection.parameters && (connection.parameters.CallSid || connection.parameters.callSid), status: connection && typeof connection.status === 'function' ? connection.status() : undefined });
       callActive=true; activeConnection=connection; callPhase='Connected';
       try{ const p=connection&&connection.parameters||{}; callPeer = callPeer || p.From || p.Caller || p.To || p.Called || callPeer; }catch(_){ }
       try {
@@ -242,6 +328,7 @@ async function initializeDevice(){
       try {
         if(typeof connection.on==='function'){
           connection.on('accept', () => {
+            logClient('connection:accept',{ callSid: connection && connection.parameters && (connection.parameters.CallSid || connection.parameters.callSid) });
             callPhase='Connected';
             if (!callStartTs) {
               callStartTs = Date.now();
@@ -250,9 +337,9 @@ async function initializeDevice(){
             try{ renderDialerState(); }catch(_){ }
             renderCallModal();
           });
-          connection.on('disconnect', () => finishCall(connection));
-          connection.on('cancel', () => finishCall(connection));
-          connection.on('error', () => finishCall(connection));
+          connection.on('disconnect', () => { logClient('connection:disconnect',{ callSid: connection && connection.parameters && (connection.parameters.CallSid || connection.parameters.callSid) }); finishCall(connection); });
+          connection.on('cancel', () => { logClient('connection:cancel',{ callSid: connection && connection.parameters && (connection.parameters.CallSid || connection.parameters.callSid) }); finishCall(connection); });
+          connection.on('error', (err) => { logClient('connection:error',{ error: err && err.message ? err.message : err }, 'error'); finishCall(connection); });
         }
       } catch(_){ }
       try {
@@ -263,7 +350,7 @@ async function initializeDevice(){
       } catch(_){ }
     });
 
-    device.on('disconnect',()=>{ finishCall(); });
+    device.on('disconnect',()=>{ logClient('device:disconnect',{}); finishCall(); });
 
     device.register();
   }catch(err){ console.error('[client] init error:',err); statusDiv.textContent='Could not fetch token: '+(err&&err.message?err.message:String(err)); }
@@ -282,14 +369,14 @@ if(callModalOverlay){ callModalOverlay.addEventListener('click',(e)=>{ if(e.targ
 document.addEventListener('keydown',(e)=>{ if(e.key==='Escape'){ modalMinimized=true; renderCallModal(); } });
 if(modalHangupBtn) modalHangupBtn.onclick=()=>{ try{ hangupBtn.click(); }catch(e){} };
 if(modalMuteBtn) modalMuteBtn.onclick=()=>{ try{ if(activeConnection && typeof activeConnection.mute==='function'){ const next=!isMuted; activeConnection.mute(next); isMuted=next; renderDialerState(); renderCallModal(); } }catch(e){ console.warn('mute failed',e);} };
-if(modalAnswerBtn) modalAnswerBtn.onclick=()=>{ const next=incomingQueue[0]; if(!next) return; lastEndedCall = { peer: '', duration: '', timestamp: '', wasActive: false, phase: '' }; callPhase='Connecting'; try{ if(activeConnection && activeConnection.disconnect) activeConnection.disconnect(); }catch(_){ } try{ callPeer = next && next.from ? next.from : callPeer; }catch(_){ }
+if(modalAnswerBtn) modalAnswerBtn.onclick=()=>{ const next=incomingQueue[0]; if(!next) return; lastEndedCall = { peer: '', duration: '', timestamp: '', wasActive: false, phase: '' }; callPhase='Connecting'; logClient('call:modal-answer',{ from: next && next.from, to: next && next.to, callSid: next && next.callSid }); try{ if(activeConnection && activeConnection.disconnect) activeConnection.disconnect(); }catch(_){ } try{ callPeer = next && next.from ? next.from : callPeer; }catch(_){ }
   if(next.conn && typeof next.conn.accept==='function'){ try{ next.conn.accept(); activeConnection=next.conn; callActive=true; }catch(e){} incomingQueue.shift(); } else { next.autoAnswer = true; /* keep item; it will accept when conn merges */ }
   try{ openFlyout(); activateTab('keypad'); }catch(_){ }
   renderDialerState(); renderCallModal(); };
 if(modalRejectBtn) modalRejectBtn.onclick=()=>{ const next=incomingQueue[0]; if(!next) return; try{ next.conn.reject(); }catch(e){} incomingQueue.shift(); renderCallModal(); };
 
 // Conversations
-async function initialFetch(){ try{ const r=await fetch('/conversations'); const j=await r.json(); conversations=j.conversations||[]; renderConversationList(); }catch(e){ console.warn('Failed to fetch conversations',e);} }
+async function initialFetch(){ try{ const r=await fetch('/conversations'); const j=await r.json(); conversations=j.conversations||[]; renderConversationList(); logClient('conversations:initial-load',{ count: conversations.length }); }catch(e){ console.warn('Failed to fetch conversations',e); logClient('conversations:initial-error',{ error: e && e.message ? e.message : e }, 'error'); } }
 
 function renderConversationList(){ if(!conversationListEl) return; conversationListEl.innerHTML=''; const q=(searchInput&&searchInput.value||'').trim().toLowerCase(); (conversations||[]).filter(c=>!q||(c.number||'').toLowerCase().includes(q)).forEach(c=>{ const li=document.createElement('li'); li.className='conversation-item'; li.dataset.number=c.number; const meta=document.createElement('div'); meta.className='conversation-meta'; const title=document.createElement('div'); title.className='conversation-title'; title.textContent=c.number; const sub=document.createElement('div'); sub.className='conversation-sub'; sub.textContent=c.lastText||''; meta.appendChild(title); meta.appendChild(sub); const actions=document.createElement('div'); const btn=document.createElement('button'); btn.className='call-link'; btn.textContent='Call'; btn.addEventListener('click',(e)=>{ e.stopPropagation(); try{ if(typeof window._placeOutboundCall==='function'){ window._placeOutboundCall(c.number); } else { startCall(c.number); } }catch(_){ startCall(c.number); } }); actions.appendChild(btn); li.appendChild(meta); li.appendChild(actions); li.addEventListener('click',()=>selectConversation(c.number)); conversationListEl.appendChild(li); }); }
 
@@ -300,6 +387,7 @@ function renderThread(events){ if(!threadEl) return; threadEl.innerHTML=''; thre
 // Call controls
 function startCall(number){ try{ if(typeof window._placeOutboundCall==='function'){ window._placeOutboundCall(number); return; } }catch(_){ }
   if(!device) return;
+  logClient('call:start',{ number });
   lastEndedCall = { peer: '', duration: '', timestamp: '', wasActive: false, phase: '' };
   phoneNumberInput.value=number;
   const params={ To:number };
@@ -365,7 +453,8 @@ if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Ente
   const tokenPromise = fetchToken().catch(()=>null);
   await loader; if(typeof Twilio==='undefined') throw new Error('Twilio SDK failed to load.');
   await tokenPromise; await initializeDevice(); await initialFetch();
-} catch(e){ console.error('[client] bootstrap error:',e); statusDiv.textContent='Could not fetch token: '+(e && e.message ? e.message : String(e)); } })();
+  logClient('bootstrap:ready');
+} catch(e){ console.error('[client] bootstrap error:',e); logClient('bootstrap:error',{ error: e && e.message ? e.message : e }, 'error'); statusDiv.textContent='Could not fetch token: '+(e && e.message ? e.message : String(e)); } })();
 
 // =============================
 // Flyout Dialer + Recents + Queue
@@ -455,7 +544,7 @@ if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Ente
         right.appendChild(mute); right.appendChild(hang);
       } else {
         const ans=document.createElement('button'); ans.className='primary'; ans.textContent='Answer'; if(!q.conn){ ans.title='Connecting…'; }
-        ans.onclick=()=>{
+        ans.onclick=()=>{ logClient('call:queue-answer',{ from: q && q.from, to: q && q.to, callSid: q && q.callSid });
           lastEndedCall = { peer: '', duration: '', timestamp: '', wasActive: false, phase: '' };
           try { if(activeConnection && activeConnection.disconnect) activeConnection.disconnect(); } catch(e){ console.warn('Failed to disconnect active call', e); }
           callPhase='Connecting';
@@ -549,6 +638,7 @@ if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Ente
       activeConnection = conn;
       callActive = true;
       isMuted = false;
+      logClient('call:outbound-start',{ to: num, from: params.CallerId || null });
       try {
         if (typeof conn.on === 'function') {
           conn.on('ringing', () => { callPhase = 'Ringing'; renderDialerState(); });
@@ -558,15 +648,16 @@ if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Ente
               callStartTs = Date.now();
               startCallTimer();
             }
+            logClient('connection:accept',{ callSid: conn && conn.parameters && (conn.parameters.CallSid || conn.parameters.callSid) });
             renderDialerState();
             renderQueue();
             renderCallModal();
           });
-          conn.on('disconnect', () => { callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); });
-          conn.on('cancel', () => { callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); });
-          conn.on('error', () => { callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); });
+          conn.on('disconnect', () => { logClient('connection:disconnect',{ callSid: conn && conn.parameters && (conn.parameters.CallSid || conn.parameters.callSid) }); callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); });
+          conn.on('cancel', () => { logClient('connection:cancel',{ callSid: conn && conn.parameters && (conn.parameters.CallSid || conn.parameters.callSid) }); callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); });
+          conn.on('error', (err) => { logClient('connection:error',{ callSid: conn && conn.parameters && (conn.parameters.CallSid || conn.parameters.callSid), error: err && err.message ? err.message : err }, 'error'); callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); });
         }
-      } catch (_) {}
+      }catch(_){ }
       try {
         if (typeof conn.status === 'function' && conn.status() === 'open' && !callStartTs) {
           callPhase = 'Connected';
@@ -577,8 +668,10 @@ if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Ente
     }
   } catch (e) {
     console.error('[flyout] placeOutboundCall error', e);
+    logClient('call:outbound-error',{ to: num, error: e && e.message ? e.message : e }, 'error');
   }
 }
+
   if(flyoutFromSelect){ flyoutFromSelect.addEventListener('change', ()=>{ try{ if(fromSelect) fromSelect.value = flyoutFromSelect.value; }catch(_){} }); }
 
   // Open/close + hotkeys
