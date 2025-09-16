@@ -367,7 +367,15 @@ if(callModalMinimize) callModalMinimize.onclick=()=>{ modalMinimized=true; rende
 if(callMinimized) callMinimized.onclick=()=>{ modalMinimized=false; renderCallModal(); };
 if(callModalOverlay){ callModalOverlay.addEventListener('click',(e)=>{ if(e.target===callModalOverlay){ modalMinimized=true; renderCallModal(); } }); }
 document.addEventListener('keydown',(e)=>{ if(e.key==='Escape'){ modalMinimized=true; renderCallModal(); } });
-if(modalHangupBtn) modalHangupBtn.onclick=()=>{ try{ hangupBtn.click(); }catch(e){} };
+if(modalHangupBtn) modalHangupBtn.onclick=()=>{
+  try {
+    if (activeConnection && typeof activeConnection.disconnect === 'function') {
+      activeConnection.disconnect();
+      return;
+    }
+  } catch(_){ }
+  try { if (device && typeof device.disconnectAll === 'function') device.disconnectAll(); } catch(_){ }
+};
 if(modalMuteBtn) modalMuteBtn.onclick=()=>{ try{ if(activeConnection && typeof activeConnection.mute==='function'){ const next=!isMuted; activeConnection.mute(next); isMuted=next; renderDialerState(); renderCallModal(); } }catch(e){ console.warn('mute failed',e);} };
 if(modalAnswerBtn) modalAnswerBtn.onclick=()=>{ const next=incomingQueue[0]; if(!next) return; lastEndedCall = { peer: '', duration: '', timestamp: '', wasActive: false, phase: '' }; callPhase='Connecting'; logClient('call:modal-answer',{ from: next && next.from, to: next && next.to, callSid: next && next.callSid }); try{ if(activeConnection && activeConnection.disconnect) activeConnection.disconnect(); }catch(_){ } try{ callPeer = next && next.from ? next.from : callPeer; }catch(_){ }
   if(next.conn && typeof next.conn.accept==='function'){ try{ next.conn.accept(); activeConnection=next.conn; callActive=true; }catch(e){} incomingQueue.shift(); } else { next.autoAnswer = true; /* keep item; it will accept when conn merges */ }
@@ -433,7 +441,15 @@ if(logoutBtn) logoutBtn.addEventListener('click', async ()=>{
 
 // Misc UI listeners
 if(searchInput) searchInput.addEventListener('input', renderConversationList);
-if(headerCallBtn) headerCallBtn.addEventListener('click', ()=>{ if(selectedNumber) startCall(selectedNumber); });
+if(headerCallBtn) headerCallBtn.addEventListener('click', ()=>{
+  try {
+    if (callActive && activeConnection && typeof activeConnection.disconnect === 'function') {
+      activeConnection.disconnect();
+      return;
+    }
+  } catch(_){ }
+  if(selectedNumber) startCall(selectedNumber);
+});
 if(dialCallBtn) dialCallBtn.addEventListener('click', ()=>{ const number=(dialInput&&dialInput.value||'').trim(); if(!number) return; selectedNumber=number; if(selectedNumberEl) selectedNumberEl.textContent=number; startCall(number); });
 if(dialSmsBtn) dialSmsBtn.addEventListener('click', async ()=>{ const number=(dialInput&&dialInput.value||'').trim(); if(!number) return; selectedNumber=number; if(selectedNumberEl) selectedNumberEl.textContent=number; if(headerCallBtn) headerCallBtn.disabled=false; await selectConversation(number); if(messageInput) messageInput.focus(); });
 if(dialInput) dialInput.addEventListener('keydown',(e)=>{ if(e.key==='Enter'){ dialCallBtn && dialCallBtn.click(); }});
@@ -690,6 +706,7 @@ if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Ente
   function focusDial(){ if(dialInput){ try{ dialInput.focus(); }catch(_){} } }
 
   function renderDialerState(){ if(!flyout) return; flyout.classList.toggle('active-call', !!callActive); if(flyoutCall){ flyoutCall.textContent = callActive? 'Hang Up' : 'Call'; }
+    try { if (headerCallBtn) { headerCallBtn.textContent = callActive ? 'Hang Up' : 'Call'; headerCallBtn.disabled = !selectedNumber && !callActive; } } catch(_){ }
     if(flyoutMute){
       if(callActive){
         flyoutMute.classList.remove('hidden');

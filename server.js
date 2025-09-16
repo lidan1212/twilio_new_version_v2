@@ -576,6 +576,9 @@ app.use((req, res, next) => {
   next();
 });
 
+// Attach session user before any guards that depend on req.user
+app.use(authAttach);
+// Guard access to app-logs if not authenticated
 app.use((req,res,next)=>{ try { if (req.path === '/app-logs.html' && !req.user) { return res.redirect('/login.html'); } } catch(_){} next(); });
 
 app.use(express.static('public')); // Serve static files from 'public' folder
@@ -614,7 +617,6 @@ const sessions = new Map(); // sid -> { username, isAdmin, createdAt }
 function setSession(res, user){ const sid=crypto.randomBytes(24).toString('hex'); sessions.set(sid, { username:user.username, isAdmin:!!user.isAdmin, createdAt:Date.now() }); res.setHeader('Set-Cookie', `sid=${sid}; HttpOnly; SameSite=Lax; Path=/`); }
 function clearSession(req,res){ try{ const sid=parseCookies(req.headers.cookie||'').sid; if(sid) sessions.delete(sid);}catch{} res.setHeader('Set-Cookie', 'sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'); }
 function authAttach(req,res,next){ try{ const sid=parseCookies(req.headers.cookie||'').sid; const s=sid&&sessions.get(sid); if(s) req.user={ username:s.username, isAdmin:!!s.isAdmin }; }catch{} next(); }
-app.use(authAttach);
 function requireAuth(req,res,next){ if(!req.user) return res.status(401).json({ error:'unauthorized' }); next(); }
 function requireAdmin(req,res,next){ if(!req.user||!req.user.isAdmin) return res.status(403).json({ error:'forbidden' }); next(); }
 
