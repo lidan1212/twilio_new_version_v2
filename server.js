@@ -1458,7 +1458,12 @@ app.post('/hangup', async (req, res) => {
 io.on('connection', (socket) => {
   console.log('A user connected');
   socket.emit('update-log', callLog); // Send current log to the new user
-  socket.emit('conversations:all', summarizeConversations());
+  summarizeConversations()
+    .then(list => socket.emit('conversations:all', list))
+    .catch(err => {
+      console.warn('[socket] summarize error', err);
+      socket.emit('conversations:all', []);
+    });
   socket.on('disconnect', () => {
     console.log('User disconnected');
   });
