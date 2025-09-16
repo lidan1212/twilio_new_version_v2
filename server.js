@@ -843,7 +843,7 @@ app.post('/messages/send', async (req, res) => {
 });
 
 // Messaging webhook for inbound SMS
-app.post('/sms/incoming', (req, res) => {
+app.post('/sms/incoming', async (req, res) => {
   try {
     const from = req.body && req.body.From ? req.body.From : '';
     const body = (req.body && req.body.Body) || '';
@@ -858,15 +858,17 @@ app.post('/sms/incoming', (req, res) => {
           timestamp: new Date(),
           direction: 'inbound',
           from_number: normalizeNumber(from),
-          to_number: normalizeNumber(req.body && (req.body.To||'') ),
+          to_number: normalizeNumber(req.body && (req.body.To||'')),
           body,
-          status: req.body && req.body.SmsStatus || 'received',
-          message_sid: req.body && req.body.MessageSid || null,
+          status: (req.body && req.body.SmsStatus) || 'received',
+          message_sid: (req.body && req.body.MessageSid) || null,
         };
         const { error } = await supa.from('messages').upsert(rec, { onConflict: 'message_sid' });
-        if (error) console.warn('[db] sms.incoming supa error', error.message||error);
+        if (error) console.warn('[db] sms.incoming supa error', error.message || error);
       }
-    } catch (e) { console.warn('[db] sms.incoming persist error', e && e.message ? e.message : e); }
+    } catch (e) {
+      console.warn('[db] sms.incoming persist error', e && e.message ? e.message : e);
+    }
     const r = new twiml.MessagingResponse();
     r.message('Received');
     res.type('text/xml').send(r.toString());
