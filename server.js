@@ -492,6 +492,24 @@ async function summarizeConversationsDB() {
         touch(normalizeNumber(other), { type:'call', direction:c.direction, status:c.status, timestamp:c.timestamp, agent: agentName, answeredBy: answeredName });
       }
     }
+    // Merge in-memory summaries so SMS added at runtime are surfaced
+    for (const conv of conversations.values()) {
+      if (!conv || !conv.events || !conv.events.length) continue;
+      const number = normalizeNumber(conv.number || '') || conv.number;
+      if (!number) continue;
+      for (const ev of conv.events) {
+        if (!ev) continue;
+        touch(number, {
+          type: ev.type || 'event',
+          direction: ev.direction || null,
+          status: ev.status || null,
+          timestamp: ev.timestamp || null,
+          body: ev.body || null,
+          agent: ev.agent || null,
+          answeredBy: ev.answeredBy || null,
+        });
+      }
+    }
     return Array.from(list.values()).sort((a,b)=> (b.lastAt||'').localeCompare(a.lastAt||''));
   } catch (e) { console.warn('[conv] summarize DB error', e && e.message ? e.message : e); return null; }
 }
@@ -1181,6 +1199,36 @@ app.get('/conversations/:number', async (req, res) => {
           const agentName = c.agent || c.agent_username || c.username || null;
           const answeredName = c.answered_by || c.answered_by_username || c.answered_username || null;
           events.push({ type:'call', timestamp: c.timestamp, direction: (normalizeNumber(c.from_number)===num ? 'inbound' : 'outbound'), status: c.status, durationSec: c.duration_sec||null, from: normalizeNumber(c.from_number||''), to: normalizeNumber(c.to_number||''), recordingSid: c.recording_sid||null, recordingUrl: c.recording_url||null, callSid: c.call_sid||null, agent: agentName, answeredBy: answeredName });
+        }
+      }
+      // Merge in-memory events to ensure SMS and recent activity always surface
+      const memoryConv = getConversation(num);
+      if (memoryConv && Array.isArray(memoryConv.events)){
+        const seen = new Set();
+        for (const ev of events){
+          const key = ev.callSid ? `call:${ev.callSid}` : `${ev.type}:${ev.timestamp || ''}:${ev.body || ''}:${ev.direction || ''}`;
+          seen.add(key);
+        }
+        for (const ev of memoryConv.events){
+          if (!ev) continue;
+          const key = ev.callSid ? `call:${ev.callSid}` : `${ev.type}:${ev.timestamp || ''}:${ev.body || ''}:${ev.direction || ''}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          events.push({
+            type: ev.type || 'event',
+            timestamp: ev.timestamp || null,
+            direction: ev.direction || null,
+            status: ev.status || null,
+            body: ev.body || null,
+            from: ev.from || null,
+            to: ev.to || null,
+            durationSec: typeof ev.durationSec === 'number' ? ev.durationSec : null,
+            recordingSid: ev.recordingSid || null,
+            recordingUrl: ev.recordingUrl || null,
+            callSid: ev.callSid || null,
+            agent: ev.agent || null,
+            answeredBy: ev.answeredBy || null,
+          });
         }
       }
       events.sort((a,b)=> String(a.timestamp||'').localeCompare(String(b.timestamp||'')));

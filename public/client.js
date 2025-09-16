@@ -18,6 +18,7 @@ const dialInput = document.getElementById('dial-input');
 const dialCallBtn = document.getElementById('dial-call-btn');
 const dialSmsBtn = document.getElementById('dial-sms-btn');
 const fromSelect = document.getElementById('from-select');
+const logoutBtn = document.getElementById('logout-btn');
 
 // Unified modal refs
 const callModalOverlay = document.getElementById('call-modal-overlay');
@@ -243,6 +244,13 @@ function startCall(number){ try{ if(typeof window._placeOutboundCall==='function
 }
 
 hangupBtn.addEventListener('click', async ()=>{ try{ hangupBtn.disabled=true; statusDiv.textContent='Hanging up…'; if(activeConnection){ if(typeof activeConnection.disconnect==='function'){ try{ activeConnection.disconnect(); }catch(e){} } if(typeof activeConnection.cancel==='function'){ try{ activeConnection.cancel(); }catch(e){} } } else if(device && typeof device.disconnectAll==='function'){ device.disconnectAll(); } setTimeout(async ()=>{ if(!callActive) return; try{ const resp=await fetch('/hangup',{ method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ identity: currentIdentity, callSid: (activeConnection && activeConnection.parameters && activeConnection.parameters.CallSid) || undefined })}); console.log('[client] /hangup status', resp.status); }catch(e){ console.warn('hangup fallback failed',e);} }, 1200); }catch(e){ console.error('hangup error',e);} });
+
+if(logoutBtn) logoutBtn.addEventListener('click', async ()=>{
+  if(logoutBtn.disabled) return;
+  logoutBtn.disabled = true;
+  try { await fetch('/auth/logout', { method:'POST' }); } catch(_) {}
+  location.href = '/login.html';
+});
 
 // Misc UI listeners
 if(searchInput) searchInput.addEventListener('input', renderConversationList);
