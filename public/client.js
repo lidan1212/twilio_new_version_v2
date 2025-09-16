@@ -487,6 +487,87 @@ if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Ente
   let currentTab = 'recents';
   let kbdBackspaceHold = null;
 
+  // Sync the main "from" select options into the flyout select
+  function syncFromOptions(){
+    try {
+      // If there's no flyout select, consider it synced to avoid loops
+      if (!flyoutFromSelect) { fromSynced = true; return; }
+      // Clear and mirror options from the primary select
+      flyoutFromSelect.innerHTML = '';
+      if (fromSelect && fromSelect.options && fromSelect.options.length) {
+        Array.from(fromSelect.options).forEach(opt => {
+          const o = document.createElement('option');
+          o.value = opt.value;
+          o.textContent = opt.textContent;
+          flyoutFromSelect.appendChild(o);
+        });
+        // Propagate current value (fallback to first option)
+        try {
+          const sel = fromSelect.value || (fromSelect.options[0] && fromSelect.options[0].value) || '';
+          if (sel) {
+            flyoutFromSelect.value = sel;
+          }
+        } catch(_){}
+        // Keep flyout in sync when the main select changes
+        try {
+          if (fromSelect && !fromSelect._syncedToFlyout) {
+            fromSelect.addEventListener('change', () => {
+              try { if (flyoutFromSelect) flyoutFromSelect.value = fromSelect.value; } catch(_){}
+            });
+            fromSelect._syncedToFlyout = true;
+          }
+        } catch(_){}
+      }
+      fromSynced = true;
+    } catch(_){}
+  }
+
+  // Wire keypad interactions for the flyout dialer
+  function wireKeypad(){
+    try {
+      if (Array.isArray(keypadKeys)){
+        keypadKeys.forEach(btn => {
+          if (!btn || btn._wired) return;
+          btn._wired = true;
+          btn.addEventListener('click', () => {
+            try { beep(); } catch(_){ }
+            const d = (btn.dataset && btn.dataset.key) || (btn.textContent||'').trim();
+            if (!d) return;
+            // If on a live call and API available, send DTMF; always update display
+            try { if (callActive && activeConnection && typeof activeConnection.sendDigits === 'function') activeConnection.sendDigits(d); } catch(_){ }
+            appendDigit(d);
+          });
+        });
+      }
+      if (flyoutBackspace && !flyoutBackspace._wired){
+        flyoutBackspace._wired = true;
+        flyoutBackspace.addEventListener('click', () => { try { backspaceOnce(); } catch(_){ } });
+        flyoutBackspace.addEventListener('mousedown', () => {
+          try { if (backspaceTimer) clearInterval(backspaceTimer); } catch(_){ }
+          backspaceTimer = setInterval(() => { try { backspaceOnce(); } catch(_){ } }, 100);
+        });
+        ['mouseup','mouseleave','mouseout','touchend','touchcancel'].forEach(ev => {
+          flyoutBackspace.addEventListener(ev, () => { try { if (backspaceTimer) clearInterval(backspaceTimer); backspaceTimer = null; } catch(_){ } });
+        });
+      }
+      if (flyoutCall && !flyoutCall._wired){
+        flyoutCall._wired = true;
+        flyoutCall.addEventListener('click', () => {
+          try {
+            if (callActive) {
+              if (activeConnection && typeof activeConnection.disconnect === 'function') activeConnection.disconnect();
+              return;
+            }
+            const number = (getDialValue()||'').trim();
+            if (!number) return;
+            try { if (flyoutFromSelect && fromSelect) fromSelect.value = flyoutFromSelect.value || fromSelect.value; } catch(_){ }
+            placeOutboundCall(number, flyoutFromSelect && flyoutFromSelect.value);
+          } catch(_){ }
+        });
+      }
+    } catch(_){ }
+  }
+
   function openFlyout(){ if(!flyout) return; flyout.classList.remove('hidden'); // animate
     requestAnimationFrame(()=>flyout.classList.add('open'));
     flyoutOpen = true; activateTab('keypad'); focusDial(); updateBadges(); renderQueue(); attachKbd(); }
