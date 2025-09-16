@@ -65,6 +65,9 @@ function toDigits(value) {
 const RECORD_ALL_CALLS = String(process.env.RECORD_ALL_CALLS || 'true').toLowerCase() !== 'false';
 const DEFAULT_AGENT_IDENTITY = process.env.DEFAULT_AGENT_IDENTITY || 'admin';
 
+// Final call statuses that indicate a call has ended
+const FINAL_CALL_STATUSES = new Set(['completed','no-answer','busy','failed','canceled']);
+
 // Simple persistent store for selected/app numbers
 const DATA_DIR = path.join(__dirname, 'data');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
@@ -546,7 +549,7 @@ app.use((req, res, next) => {
 
 // Disable caching for frontend assets during development to avoid stale JS/HTML
 app.use((req, res, next) => {
-  if (/\.(js|css|html)$/.test(req.path) || req.path === '/') {
+  if (/[.](js|css|html)$/.test(req.path) || req.path === '/') {
     res.set('Cache-Control', 'no-store');
   }
   next();
@@ -909,19 +912,6 @@ function handleCallStatus(req, res) {
         }
       } catch (e) { console.warn('[db] call-status upsert error', e && e.message ? e.message : e); }
 
-      try {
-        const payload = {
-          callSid: childSid || parentSid || null,
-          status,
-          direction: entry.event && entry.event.direction || null,
-          from: entry.event && entry.event.from || null,
-          to: entry.event && entry.event.to || null,
-        };
-        io.emit('call-status:update', payload);
-      } catch (e) {
-        console.warn('[socket] call-status emit error', e && e.message ? e.message : e);
-      }
-
       // Recents plumbing
       try {
         const sidKey = childSid || parentSid || `${entry.number}-${status}-${Date.now()}`;
@@ -945,10 +935,31 @@ function handleCallStatus(req, res) {
         }
       } catch (e) { console.warn('[recents] status hook error', e); }
     }
+
+    // NEW: If call has reached a final status, end the call legs and clear tracking
+    try {
+      if (restClient) {
+        if (parentSid && FINAL_CALL_STATUSES.has(status)) {
+          restClient.calls(parentSid).update({ status: 'completed' })
+            .catch(e => console.warn('[call-status] parent hangup error', e && e.message ? e.message : e));
+        }
+        if (childSid && FINAL_CALL_STATUSES.has(status)) {
+          restClient.calls(childSid).update({ status: 'completed' })
+            .catch(() => {});
+        }
+        for (const [identity, sid] of activeCallsByIdentity.entries()) {
+          if (sid === parentSid || sid === childSid) {
+            activeCallsByIdentity.delete(identity);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[call-status] final cleanup error', err && err.message ? err.message : err);
+    }
   } catch (e) {
     console.warn('[call-status] error', e);
   }
-  try { io.emit('call-status-update', { parentSid: src.CallSid || null, childSid: src.DialCallSid || null, status }); } catch(_) {}
+  try { io.emit('call-status-update', { parentSid: req.body && req.body.CallSid || req.query && req.query.CallSid || null, childSid: req.body && req.body.DialCallSid || req.query && req.query.DialCallSid || null, status }); } catch(_) {}
   res.type('text/plain').send('OK');
 }
 app.post('/call-status', handleCallStatus);
