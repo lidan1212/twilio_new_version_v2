@@ -654,6 +654,8 @@ app.get('/logs.js', (req,res)=> res.sendFile(path.join(__dirname,'logs.js')));
 app.get('/', (req,res)=>{ if(!req.user) return res.redirect('/login.html'); res.sendFile(path.join(__dirname,'public','index.html')); });
 app.get('/index.html', (req,res)=>{ if(!req.user) return res.redirect('/login.html'); res.sendFile(path.join(__dirname,'public','index.html')); });
 app.get('/reports.html', (req,res)=>{ if(!req.user) return res.redirect('/login.html'); res.sendFile(path.join(__dirname,'public','reports.html')); });
+// Quiet favicon requests (avoid 404 noise in console)
+app.get('/favicon.ico', (req,res)=>{ res.status(204).end(); });
 
 // Env visibility endpoint (does not leak secrets; shows presence and lengths only)
 app.get('/debug/env', (req, res) => {
@@ -759,10 +761,11 @@ async function handleVoice(req, res) {
   const response = new twiml.VoiceResponse();
   const to = (req.body && req.body.To ? String(req.body.To) : '').trim();
   console.log('[voice] Incoming TwiML App request. Body:', req.body);
+  // Extract From early so logging doesn't reference an uninitialized variable
+  const from = req.body && req.body.From ? String(req.body.From) : '';
   addAppLog('info','voice','twiml request',{ to, from, direction: req.body && req.body.Direction, parentCallSid: req.body && req.body.CallSid });
 
   // Record parent call SID by identity for force-hangup fallback
-  const from = req.body && req.body.From ? String(req.body.From) : '';
   const identityMatch = from.startsWith('client:') ? from.slice('client:'.length) : null;
   const parentCallSid = req.body && req.body.CallSid ? String(req.body.CallSid) : null;
   if (identityMatch && parentCallSid) {

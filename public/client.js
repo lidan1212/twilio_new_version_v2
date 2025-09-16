@@ -661,7 +661,22 @@ if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Ente
       }
       li.appendChild(left); li.appendChild(right); queueUl.appendChild(li); }); updateBadges(); }
 
-  function beep(){ try{ const ctx = new (window.AudioContext||window.webkitAudioContext)(); const o=ctx.createOscillator(); const g=ctx.createGain(); o.type='sine'; o.frequency.value=880; o.connect(g); g.connect(ctx.destination); g.gain.setValueAtTime(0.0001, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.05, ctx.currentTime+0.01); o.start(); setTimeout(()=>{ try{ g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime+0.01); o.stop(); ctx.close(); }catch(_){ } }, 150); }catch(_){ /* autoplay may block */ } }
+  function beep(){
+    try{
+      // Only attempt if a user gesture likely occurred to avoid autoplay errors
+      const ua = (navigator && navigator.userActivation && navigator.userActivation.isActive) ? true : false;
+      if (!ua) return; // skip if no user gesture
+      const Ctx = (window.AudioContext||window.webkitAudioContext);
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      const o=ctx.createOscillator(); const g=ctx.createGain();
+      o.type='sine'; o.frequency.value=880; o.connect(g); g.connect(ctx.destination);
+      g.gain.setValueAtTime(0.0001, ctx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.05, ctx.currentTime+0.01);
+      o.start();
+      setTimeout(()=>{ try{ g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime+0.01); o.stop(); ctx.close(); }catch(_){ } }, 150);
+    }catch(_){ }
+  }
 
   // Tabs
   function activateTab(name){ if(!tabsBar) return; currentTab=name; tabButtons.forEach(btn=>{ btn.classList.toggle('active', btn.dataset.tab===name); }); const panes=[paneRecents,paneKeypad,paneVoicemail,paneQueue]; panes.forEach(p=>{ if(!p) return; const is = (p.id === `tab-${name}`); p.classList.toggle('hidden', !is); }); if(name==='queue') renderQueue(); if(name==='recents') renderRecents(); if(name==='keypad') { focusDial(); renderDialerState(); } }
