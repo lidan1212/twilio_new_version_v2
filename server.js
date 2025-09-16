@@ -175,7 +175,7 @@ const dbReady = (async () => {
     }
   } catch (e) {
     console.error('[db] init error', e && e.message ? e.message : e);
-    throw e;
+    dbPool = null;
   }
   return dbPool;
 })();
