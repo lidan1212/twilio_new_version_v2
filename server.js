@@ -909,6 +909,19 @@ function handleCallStatus(req, res) {
         }
       } catch (e) { console.warn('[db] call-status upsert error', e && e.message ? e.message : e); }
 
+      try {
+        const payload = {
+          callSid: childSid || parentSid || null,
+          status,
+          direction: entry.event && entry.event.direction || null,
+          from: entry.event && entry.event.from || null,
+          to: entry.event && entry.event.to || null,
+        };
+        io.emit('call-status:update', payload);
+      } catch (e) {
+        console.warn('[socket] call-status emit error', e && e.message ? e.message : e);
+      }
+
       // Recents plumbing
       try {
         const sidKey = childSid || parentSid || `${entry.number}-${status}-${Date.now()}`;

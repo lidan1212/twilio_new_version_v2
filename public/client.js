@@ -97,6 +97,31 @@ async function setupSocket(){ try{ if(typeof io==='undefined') await loadScript(
         if (!found) { incomingQueue.push({ conn:null, from:e.from, to:e.to, toFriendly:e.toFriendlyName, callSid:e.callSid, autoAnswer:false }); }
         renderCallModal();
       });
+      socket.on('call-status:update', (payload) => {
+        try {
+          if (!payload || !payload.status) return;
+          const status = String(payload.status || '').toLowerCase();
+          const endStates = ['completed','disconnected','canceled','failed','busy','no-answer'];
+          if (!endStates.includes(status)) return;
+          const currentSid = activeConnection && activeConnection.parameters && (activeConnection.parameters.CallSid || activeConnection.parameters.callSid);
+          if (currentSid && payload.callSid && currentSid !== payload.callSid) return;
+          if (typeof window._finishCall === 'function') {
+            window._finishCall(activeConnection || null);
+          } else {
+            callActive = false;
+            activeConnection = null;
+            callPhase = 'Disconnected';
+            stopCallTimer();
+            callStartTs = null;
+            isMuted = false;
+            try { callPeer = null; } catch(_){}
+            try { renderDialerState(); } catch(_){}
+            renderCallModal();
+          }
+        } catch (err) {
+          console.warn('call-status:update handler error', err);
+        }
+      });
     } }catch(e){ console.warn('socket setup failed',e);} }
 
 // Token + Device
@@ -110,7 +135,7 @@ async function initializeDevice(){
 
     device.on('registered',()=>{ statusDiv.textContent='Ready to make calls'; callBtn.disabled=false; callPhase='Idle'; try{ renderDialerState(); }catch(_){} });
     device.on('unregistered',()=>{ statusDiv.textContent='Device unregistered'; callBtn.disabled=true; hangupBtn.disabled=true; callPhase='Disconnected'; try{ renderDialerState(); }catch(_){} });
-    device.on('error',(e)=>{ console.error('Twilio.Device Error:',e); statusDiv.textContent='Error: '+(e&&e.message?e.message:String(e)); });
+    device.on('error',(e)=>{ console.error('Twilio.Device Error:',e); statusDiv.textContent='Error: '+(e&&e.message?e.message:String(e)); try { if (typeof window._finishCall === 'function') window._finishCall(activeConnection || null); } catch(_){} });
 
     device.on('incoming',(connection)=>{
       const from=(connection.parameters && (connection.parameters.From||connection.parameters.Caller))||'Unknown';
@@ -148,6 +173,7 @@ async function initializeDevice(){
       try{ renderQueue(); updateBadges(); }catch(_){ }
       setTimeout(()=>{ if(!callActive){ callPhase='Idle'; try{ renderDialerState(); }catch(_){ } } }, 1000);
     };
+    try { window._finishCall = finishCall; } catch(_){}
 
     device.on('connect',(connection)=>{
       callActive=true; activeConnection=connection; callPhase='Connected';
