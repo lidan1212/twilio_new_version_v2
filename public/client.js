@@ -93,7 +93,31 @@ async function setupSocket(){ try{ if(typeof io==='undefined') await loadScript(
             break;
           }
         }
-        if (!found) { incomingQueue.push({ conn:null, from:e.from, to:e.to, toFriendly:e.toFriendlyName, callSid:e.callSid, autoAnswer:false }); }
+        if (!found) { incomingQueue.push({ conn:null, from:e.from, to:e.to, toFriendly:e.toFriendlyName, callSid:e.callSid, autoAnswer:false })
+      socket.on('call-status-update', (data) => {
+        const { callSid, status } = data || {};
+        try {
+          const currentCallSid = (activeConnection && activeConnection.parameters && activeConnection.parameters.CallSid) || null;
+          if (currentCallSid && callSid && currentCallSid === callSid) {
+            const endStates = ['completed', 'canceled', 'no-answer', 'failed', 'busy'];
+            if (endStates.includes(String(status || '').toLowerCase())) {
+              callActive = false;
+              callPhase = 'Disconnected';
+              callPeer = null;
+              if (activeConnection && typeof activeConnection.disconnect === 'function') {
+                try { activeConnection.disconnect(); } catch(_) {}
+              }
+              activeConnection = null;
+              stopCallTimer();
+              renderDialerState();
+              renderCallModal();
+            }
+          }
+        } catch (e) {
+          console.warn('call-status-update handler error', e);
+        }
+      });
+; }
         renderCallModal();
       });
     } }catch(e){ console.warn('socket setup failed',e);} }
@@ -207,7 +231,8 @@ if(headerCallBtn) headerCallBtn.addEventListener('click', ()=>{ if(selectedNumbe
 if(dialCallBtn) dialCallBtn.addEventListener('click', ()=>{ const number=(dialInput&&dialInput.value||'').trim(); if(!number) return; selectedNumber=number; if(selectedNumberEl) selectedNumberEl.textContent=number; startCall(number); });
 if(dialSmsBtn) dialSmsBtn.addEventListener('click', async ()=>{ const number=(dialInput&&dialInput.value||'').trim(); if(!number) return; selectedNumber=number; if(selectedNumberEl) selectedNumberEl.textContent=number; if(headerCallBtn) headerCallBtn.disabled=false; await selectConversation(number); if(messageInput) messageInput.focus(); });
 if(dialInput) dialInput.addEventListener('keydown',(e)=>{ if(e.key==='Enter'){ dialCallBtn && dialCallBtn.click(); }});
-if(sendMessageBtn) sendMessageBtn.addEventListener('click', async ()=>{ const text=(messageInput&&messageInput.value||'').trim(); if(!selectedNumber||!text) return; try{ const body={ to:selectedNumber, body:text }; if(fromSelect && fromSelect.value) body.from=fromSelect.value; const r=await fetch('/messages/send',{ method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)}); if(!r.ok){ console.warn('Send failed', await r.text()); } else { messageInput.value=''; await selectConversation(selectedNumber); } }catch(e){ console.warn('Send error',e);} });
+if(sendMessageBtn) sendMessageBtn.addEventListener('click', async ()=>{ const text=(messageInput&&messageInput.value||'').trim(); if(!selectedNumber||!text) return; try{ const body={ to:selectedNumber, body:text };
+    if (typeof AGENT_ID !== 'undefined' && AGENT_ID) { body.agent = AGENT_ID; } if(fromSelect && fromSelect.value) body.from=fromSelect.value; const r=await fetch('/messages/send',{ method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)}); if(!r.ok){ console.warn('Send failed', await r.text()); } else { messageInput.value=''; await selectConversation(selectedNumber); } }catch(e){ console.warn('Send error',e);} });
 if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); sendMessageBtn && sendMessageBtn.click(); }});
 
 // Boot
