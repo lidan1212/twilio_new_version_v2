@@ -120,7 +120,7 @@ const callRecords = loadCallRecords();
 
 // Supabase client (HTTPS) — preferred in production
 let supa = null;
-(async () => {
+async function initSupabase() {
   try {
     const supaUrl = process.env.SUPABASE_URL;
     const supaKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
@@ -132,43 +132,48 @@ let supa = null;
   } catch (e) {
     console.error('[db] supabase init error', e && e.message ? e.message : e);
   }
-})();
+}
+const supaReady = initSupabase();
 
 // --- Database (Supabase/Postgres) ---
 let dbPool = null;
-if (process.env.DATABASE_URL) {
-  (async () => {
-    try {
-      // Force IPv4 by resolving the host and building Pool with explicit host IP
-      const u = new URL(process.env.DATABASE_URL.replace('postgresql://','postgres://'));
-      const host = u.hostname;
-      const hostOverride = process.env.PGHOSTADDR || null; // optional IPv4 override via env
-      let v4 = hostOverride || null;
-      if (!v4) {
-        try { const rr = await dns.promises.lookup(host, { family: 4 }); v4 = rr && rr.address; } catch (e) { console.warn('[db] IPv4 lookup failed, falling back to hostname', e && e.message ? e.message : e); }
+async function initDbPool() {
+  if (!process.env.DATABASE_URL) return;
+  try {
+    const u = new URL(process.env.DATABASE_URL.replace('postgresql://','postgres://'));
+    const host = u.hostname;
+    const hostOverride = process.env.PGHOSTADDR || null;
+    let v4 = hostOverride || null;
+    if (!v4) {
+      try {
+        const rr = await dns.promises.lookup(host, { family: 4 });
+        v4 = rr && rr.address;
+      } catch (e) {
+        console.warn('[db] IPv4 lookup failed, falling back to hostname', e && e.message ? e.message : e);
       }
-      const forceLookup = (hostname, options, callback) => {
-        try { return dns.lookup(hostname, { family: 4 }, callback); } catch (e) { return callback(e); }
-      };
-      const poolOpts = v4 ? {
-        host: v4,
-        port: Number(u.port || 5432),
-        user: decodeURIComponent(u.username || ''),
-        password: decodeURIComponent(u.password || ''),
-        database: (u.pathname || '').replace(/^\//,''),
-        // pass original hostname for TLS SNI while forcing IPv4 address for socket connect
-        ssl: { rejectUnauthorized: false, servername: host },
-        lookup: forceLookup,
-      } : { connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, lookup: forceLookup };
-      dbPool = new Pool(poolOpts);
-      // simple probe
-      const probe = await dbPool.query('select 1 as x');
-      if (probe && probe.rows && probe.rows[0] && probe.rows[0].x === 1) {
-        console.log('[db] Connected pool', v4 ? `(ipv4 ${v4})` : '(default hostname)');
-      }
-    } catch (e) { console.error('[db] init error', e && e.message ? e.message : e); }
-  })();
+    }
+    const forceLookup = (hostname, options, callback) => {
+      try { return dns.lookup(hostname, { family: 4 }, callback); } catch (e) { return callback(e); }
+    };
+    const poolOpts = v4 ? {
+      host: v4,
+      port: Number(u.port || 5432),
+      user: decodeURIComponent(u.username || ''),
+      password: decodeURIComponent(u.password || ''),
+      database: (u.pathname || '').replace(/^\//,''),
+      ssl: { rejectUnauthorized: false, servername: host },
+      lookup: forceLookup,
+    } : { connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, lookup: forceLookup };
+    dbPool = new Pool(poolOpts);
+    const probe = await dbPool.query('select 1 as x');
+    if (probe && probe.rows && probe.rows[0] && probe.rows[0].x === 1) {
+      console.log('[db] Connected pool', v4 ? `(ipv4 ${v4})` : '(default hostname)');
+    }
+  } catch (e) {
+    console.error('[db] init error', e && e.message ? e.message : e);
+  }
 }
+const dbReady = initDbPool();
 
 async function dbQuery(text, params) {
   if (!dbPool) return null;
@@ -255,7 +260,7 @@ async function seedAdminPasswordIfNeeded() {
     }
   } catch (e) { console.warn('[auth] seed admin password error', e && e.message ? e.message : e); }
 }
-if (dbPool || supa) { seedAdminPasswordIfNeeded(); }
+// seedAdminPasswordIfNeeded will be triggered after initialization completes
 
 async function upsertCallRow(row) {
   if (!row.callSid) return;
@@ -893,7 +898,7 @@ function handleCallStatus(req, res) {
   } catch (e) {
     console.warn('[call-status] error', e);
   }
-  try { io.emit('call-status-update', { callSid: (src.DialCallSid||src.CallSid), status }); } catch(_) {}
+  try { io.emit('call-status-update', { parentSid: src.CallSid || null, childSid: src.DialCallSid || null, status }); } catch(_) {}
   res.type('text/plain').send('OK');
 }
 app.post('/call-status', handleCallStatus);
@@ -977,7 +982,7 @@ app.post('/sms/incoming', async (req, res) => {
     res.type('text/xml').send(r.toString());
   } catch (e) {
     console.error('[sms/incoming] error', e);
-    try { io.emit('call-status-update', { callSid: (src.DialCallSid||src.CallSid), status }); } catch(_) {}
+    try { io.emit('call-status-update', { parentSid: src.CallSid || null, childSid: src.DialCallSid || null, status }); } catch(_) {}
   res.type('text/plain').send('OK');
   }
 });
@@ -1041,7 +1046,7 @@ function handleRecordingStatus(req, res) {
   } catch (e) {
     console.warn('[recording-status] error', e);
   }
-  try { io.emit('call-status-update', { callSid: (src.DialCallSid||src.CallSid), status }); } catch(_) {}
+  try { io.emit('call-status-update', { parentSid: src.CallSid || null, childSid: src.DialCallSid || null, status }); } catch(_) {}
   res.type('text/plain').send('OK');
 }
 app.post('/recording-status', handleRecordingStatus);
@@ -1112,7 +1117,7 @@ app.get('/conversations/:number', async (req, res) => {
     if (supa) {
       const [mRes, cRes] = await Promise.all([
         supa.from('messages').select('timestamp, from_number, to_number, body, direction, agent').or(`from_number.eq.${num},to_number.eq.${num}`).order('timestamp',{ ascending:true }).limit(2000),
-        supa.from('calls').select('timestamp, from_number, to_number, status, direction, duration_sec, recording_sid, recording_url, call_sid').or(`from_number.eq.${num},to_number.eq.${num}`).order('timestamp',{ ascending:true }).limit(2000),
+        supa.from('calls').select('timestamp, from_number, to_number, status, direction, duration_sec, recording_sid, recording_url, call_sid, agent, answered_by').or(`from_number.eq.${num},to_number.eq.${num}`).order('timestamp',{ ascending:true }).limit(2000),
       ]);
       const events = [];
       if (!mRes.error && Array.isArray(mRes.data)){
@@ -1122,7 +1127,7 @@ app.get('/conversations/:number', async (req, res) => {
       }
       if (!cRes.error && Array.isArray(cRes.data)){
         for (const c of cRes.data){
-          events.push({ type:'call', timestamp: c.timestamp, direction: (normalizeNumber(c.from_number)===num ? 'inbound' : 'outbound'), status: c.status, durationSec: c.duration_sec||null, from: normalizeNumber(c.from_number||''), to: normalizeNumber(c.to_number||''), recordingSid: c.recording_sid||null, recordingUrl: c.recording_url||null, callSid: c.call_sid||null });
+          events.push({ type:'call', timestamp: c.timestamp, direction: (normalizeNumber(c.from_number)===num ? 'inbound' : 'outbound'), status: c.status, durationSec: c.duration_sec||null, from: normalizeNumber(c.from_number||''), to: normalizeNumber(c.to_number||''), recordingSid: c.recording_sid||null, recordingUrl: c.recording_url||null, callSid: c.call_sid||null, agent: c.agent || null, answeredBy: c.answered_by || null });
         }
       }
       events.sort((a,b)=> String(a.timestamp||'').localeCompare(String(b.timestamp||'')));
@@ -1525,6 +1530,22 @@ app.get('/vendor/twilio-voice.js', (req, res) => {
 });
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
-server.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
+
+async function startServer() {
+  await Promise.all([supaReady.catch(() => {}), dbReady.catch(() => {})]);
+  try {
+    if (dbPool || supa) {
+      await seedAdminPasswordIfNeeded();
+    }
+  } catch (e) {
+    console.warn('[auth] seed admin password deferred error', e && e.message ? e.message : e);
+  }
+  server.listen(PORT, () => {
+    console.log(`Server running on port ${PORT}`);
+  });
+}
+
+startServer().catch((e) => {
+  console.error('[server] failed to start', e && e.message ? e.message : e);
+  process.exit(1);
 });
