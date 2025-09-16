@@ -948,7 +948,6 @@ function handleCallStatus(req, res) {
   } catch (e) {
     console.warn('[call-status] error', e);
   }
-  try { io.emit('call-status-update', { parentSid: src.CallSid || null, childSid: src.DialCallSid || null, status }); } catch(_) {}
   res.type('text/plain').send('OK');
 }
 app.post('/call-status', handleCallStatus);
@@ -1032,8 +1031,7 @@ app.post('/sms/incoming', async (req, res) => {
     res.type('text/xml').send(r.toString());
   } catch (e) {
     console.error('[sms/incoming] error', e);
-    try { io.emit('call-status-update', { parentSid: src.CallSid || null, childSid: src.DialCallSid || null, status }); } catch(_) {}
-  res.type('text/plain').send('OK');
+    res.type('text/plain').send('OK');
   }
 });
 
@@ -1096,7 +1094,6 @@ function handleRecordingStatus(req, res) {
   } catch (e) {
     console.warn('[recording-status] error', e);
   }
-  try { io.emit('call-status-update', { parentSid: src.CallSid || null, childSid: src.DialCallSid || null, status }); } catch(_) {}
   res.type('text/plain').send('OK');
 }
 app.post('/recording-status', handleRecordingStatus);

@@ -49,6 +49,8 @@ let isMuted = false;
 let modalMinimized = true; // start minimized to avoid blocking UI
 let callStartTs = null;
 let callTimer = null;
+let lastEndedCall = { peer: '', duration: '', timestamp: '', wasActive: false, phase: '' };
+let lastEndedCall = { peer: '', duration: '', timestamp: '', wasActive: false, phase: '' };
 let callPeer = null; // who we are on a call with (for flyout status)
 
 function startCallTimer(){
@@ -102,21 +104,44 @@ async function setupSocket(){ try{ if(typeof io==='undefined') await loadScript(
           if (!payload || !payload.status) return;
           const status = String(payload.status || '').toLowerCase();
           const endStates = ['completed','disconnected','canceled','failed','busy','no-answer'];
-          if (!endStates.includes(status)) return;
           const currentSid = activeConnection && activeConnection.parameters && (activeConnection.parameters.CallSid || activeConnection.parameters.callSid);
           if (currentSid && payload.callSid && currentSid !== payload.callSid) return;
+
+          if (status === 'ringing') {
+            callPhase = 'Ringing';
+            try { renderDialerState(); } catch(_){}
+            renderCallModal();
+            return;
+          }
+          if (status === 'answered' || status === 'connected') {
+            callPhase = 'Connected';
+            if (!callStartTs) {
+              callStartTs = Date.now();
+              startCallTimer();
+            }
+            try { renderDialerState(); } catch(_){}
+            renderCallModal();
+            return;
+          }
+          if (!endStates.includes(status)) return;
+
           if (typeof window._finishCall === 'function') {
             window._finishCall(activeConnection || null);
           } else {
+            const prevPeer = callPeer || '';
+            const wasActive = !!callActive;
+            const prevDuration = callStartTs ? formatDuration(Date.now()-callStartTs) : '';
             callActive = false;
             activeConnection = null;
             callPhase = 'Disconnected';
             stopCallTimer();
-            callStartTs = null;
             isMuted = false;
+            lastEndedCall = { peer: prevPeer, duration: prevDuration, timestamp: new Date().toISOString(), wasActive, phase: status };
+            callStartTs = null;
             try { callPeer = null; } catch(_){}
             try { renderDialerState(); } catch(_){}
             renderCallModal();
+            setTimeout(()=>{ if(!callActive){ callPhase='Idle'; try{ renderDialerState(); }catch(_){ } } }, 3000);
           }
         } catch (err) {
           console.warn('call-status:update handler error', err);
@@ -152,18 +177,42 @@ async function initializeDevice(){
         try { connection.accept(); } catch(e){ console.error('Auto-answer accept failed', e); }
       }
 
+      lastEndedCall = { peer: '', duration: '', timestamp: '', wasActive: false, phase: '' };
+
+      try {
+        if (typeof connection.on === 'function') {
+          connection.on('accept', () => {
+            callPhase = 'Connected';
+            callStartTs = Date.now();
+            startCallTimer();
+            try{ renderDialerState(); }catch(_){ }
+            renderCallModal();
+          });
+          connection.on('ringing', () => {
+            callPhase = 'Ringing';
+            renderDialerState();
+            renderCallModal();
+          });
+        }
+      } catch(_){}
+
       try{ openFlyout(); activateTab('queue'); beep(); }catch(_){ }
       renderCallModal();
       try{ renderQueue(); updateBadges(); }catch(_){ }
     });
 
     const finishCall = (conn=null) => {
+      const wasActive = callActive;
+      const prevPhase = callPhase;
+      const prevPeer = callPeer;
+      const prevDuration = callStartTs ? formatDuration(Date.now() - callStartTs) : '';
       callActive=false;
       activeConnection=null;
       callPhase='Disconnected';
       stopCallTimer();
       callStartTs=null;
       isMuted=false;
+      lastEndedCall = { peer: prevPeer || '', duration: prevDuration, timestamp: new Date().toISOString(), wasActive, phase: prevPhase };
       if(conn){
         try{ incomingQueue = (incomingQueue||[]).filter(it=> !(it && it.conn && it.conn===conn)); }catch(_){ }
       }
@@ -171,13 +220,12 @@ async function initializeDevice(){
       try{ renderDialerState(); }catch(_){ }
       renderCallModal();
       try{ renderQueue(); updateBadges(); }catch(_){ }
-      setTimeout(()=>{ if(!callActive){ callPhase='Idle'; try{ renderDialerState(); }catch(_){ } } }, 1000);
+      setTimeout(()=>{ if(!callActive){ callPhase='Idle'; try{ renderDialerState(); }catch(_){ } } }, 3000);
     };
     try { window._finishCall = finishCall; } catch(_){}
 
     device.on('connect',(connection)=>{
       callActive=true; activeConnection=connection; callPhase='Connected';
-      if(!callStartTs) callStartTs=Date.now();
       try{ const p=connection&&connection.parameters||{}; callPeer = callPeer || p.From || p.Caller || p.To || p.Called || callPeer; }catch(_){ }
       try {
         const p=connection && connection.parameters || {};
@@ -193,8 +241,24 @@ async function initializeDevice(){
       renderCallModal();
       try {
         if(typeof connection.on==='function'){
+          connection.on('accept', () => {
+            callPhase='Connected';
+            if (!callStartTs) {
+              callStartTs = Date.now();
+              startCallTimer();
+            }
+            try{ renderDialerState(); }catch(_){ }
+            renderCallModal();
+          });
           connection.on('disconnect', () => finishCall(connection));
           connection.on('cancel', () => finishCall(connection));
+          connection.on('error', () => finishCall(connection));
+        }
+      } catch(_){ }
+      try {
+        if (typeof connection.status === 'function' && connection.status() === 'open') {
+          callStartTs = Date.now();
+          startCallTimer();
         }
       } catch(_){ }
     });
@@ -206,9 +270,9 @@ async function initializeDevice(){
 }
 
 // Modal rendering
-function renderCallModal(){ if(!callModalOverlay) return; if(!callActive && incomingQueue.length===0){ hideCallModal(); hideMinimized(); return; } if(!callActive && incomingQueue.length>0 && !incomingQueue[0].conn){ modalMinimized=true; } if(modalMinimized){ hideCallModal(); showMinimized(callActive?'On call':`${incomingQueue.length} call(s)`); return; } hideMinimized(); showCallModal(); if(callActive && activeConnection){ callModalTitle.textContent='Active Call'; const who=(activeConnection.parameters && (activeConnection.parameters.To||activeConnection.parameters.From))||selectedNumber||''; callPartyLine.textContent=`On call with ${who}`; const extra = callStartTs ? ` — ${formatDuration(Date.now()-callStartTs)}` : ''; callStateLine.textContent = (isMuted ? 'Muted' : 'Live') + extra; modalAnswerBtn.classList.add('hidden'); modalRejectBtn.classList.add('hidden'); modalMuteBtn.classList.remove('hidden'); modalHangupBtn.classList.remove('hidden'); modalMuteBtn.classList.toggle('muted', !!isMuted); modalMuteBtn.textContent = isMuted ? 'Unmute' : 'Mute'; }else{ callModalTitle.textContent='Incoming Call'; const next=incomingQueue[0]; if(next){ const toName= next.toFriendly || getFriendlyNameForNumber(next.to||''); callPartyLine.textContent = toName ? `From ${next.from} to ${toName}` : `From ${next.from}`; callStateLine.textContent = next.conn ? (incomingQueue.length-1>0?`${incomingQueue.length-1} more waiting`: ''): 'Connecting… Tap pill to reopen'; } if(next && next.conn){ modalAnswerBtn.classList.remove('hidden'); modalRejectBtn.classList.remove('hidden'); } else { modalAnswerBtn.classList.add('hidden'); modalRejectBtn.classList.add('hidden'); } modalMuteBtn.classList.add('hidden'); modalMuteBtn.classList.remove('muted'); modalMuteBtn.textContent='Mute'; modalHangupBtn.classList.add('hidden'); }
+function renderCallModal(){ if(!callModalOverlay) return; if(!callActive && incomingQueue.length===0){ hideCallModal(); hideMinimized(); return; } if(!callActive && incomingQueue.length>0 && !incomingQueue[0].conn){ modalMinimized=true; } if(modalMinimized){ hideCallModal(); showMinimized(callActive?'On call':`${incomingQueue.length} call(s)`); return; } hideMinimized(); showCallModal(); if(callActive && activeConnection){ const who=(activeConnection.parameters && (activeConnection.parameters.To||activeConnection.parameters.From))||selectedNumber||''; const statusText = (callPhase==='Connected' ? 'On call' : callPhase); const extra = callStartTs ? ` — ${formatDuration(Date.now()-callStartTs)}` : ''; callModalTitle.textContent='Active Call'; callPartyLine.textContent = statusText ? `${statusText} with ${who}` : `Call with ${who}`; callStateLine.textContent = (isMuted ? 'Muted' : 'Live') + extra; modalAnswerBtn.classList.add('hidden'); modalRejectBtn.classList.add('hidden'); modalMuteBtn.classList.remove('hidden'); modalHangupBtn.classList.remove('hidden'); modalMuteBtn.classList.toggle('muted', !!isMuted); modalMuteBtn.textContent = isMuted ? 'Unmute' : 'Mute'; } else if (callPhase==='Ringing' || callPhase==='Connecting'){ const who = selectedNumber || callPeer || ''; callModalTitle.textContent = callPhase; callPartyLine.textContent = callPhase === 'Ringing' ? `Ringing ${who}` : `Connecting to ${who}`; callStateLine.textContent = 'Waiting for answer…'; modalAnswerBtn.classList.add('hidden'); modalRejectBtn.classList.add('hidden'); modalMuteBtn.classList.add('hidden'); modalMuteBtn.classList.remove('muted'); modalHangupBtn.classList.remove('hidden'); } else if (!callActive && callPhase==='Disconnected' && lastEndedCall.wasActive){ const who = lastEndedCall.peer || selectedNumber || ''; callModalTitle.textContent='Call Ended'; callPartyLine.textContent = who ? `Call with ${who} ended` : 'Call ended'; callStateLine.textContent = lastEndedCall.duration ? `Duration ${lastEndedCall.duration}` : 'Duration not available'; modalAnswerBtn.classList.add('hidden'); modalRejectBtn.classList.add('hidden'); modalMuteBtn.classList.add('hidden'); modalMuteBtn.classList.remove('muted'); modalHangupBtn.classList.add('hidden'); }else{ callModalTitle.textContent='Incoming Call'; const next=incomingQueue[0]; if(next){ const toName= next.toFriendly || getFriendlyNameForNumber(next.to||''); callPartyLine.textContent = toName ? `From ${next.from} to ${toName}` : `From ${next.from}`; callStateLine.textContent = next.conn ? (incomingQueue.length-1>0?`${incomingQueue.length-1} more waiting`: ''): 'Connecting… Tap pill to reopen'; } if(next && next.conn){ modalAnswerBtn.classList.remove('hidden'); modalRejectBtn.classList.remove('hidden'); } else { modalAnswerBtn.classList.add('hidden'); modalRejectBtn.classList.add('hidden'); } modalMuteBtn.classList.add('hidden'); modalMuteBtn.classList.remove('muted'); modalMuteBtn.textContent='Mute'; modalHangupBtn.classList.add('hidden'); }
   // queue list
-  queueList.innerHTML=''; incomingQueue.slice(1).forEach(q=>{ const li=document.createElement('li'); const left=document.createElement('div'); const right=document.createElement('div'); const toName=q.toFriendly || getFriendlyNameForNumber(q.to||''); left.textContent = toName ? `${q.from} → ${toName}` : q.from; const btn=document.createElement('button'); btn.className='secondary'; btn.textContent='Answer'; btn.onclick=()=>{ try{ if(activeConnection && activeConnection.disconnect) activeConnection.disconnect(); }catch(e){} callPhase='Connecting'; callStartTs = Date.now(); try{ callPeer = q && q.from ? q.from : callPeer; }catch(_){ } startCallTimer(); renderDialerState(); try{ openFlyout(); activateTab('keypad'); }catch(_){ } setTimeout(()=>{ try{ q.conn && q.conn.accept(); activeConnection=q.conn; callActive=true; renderCallModal(); }catch(e){} incomingQueue=incomingQueue.filter(x=>x!==q); renderCallModal(); },300); }; right.appendChild(btn); li.appendChild(left); li.appendChild(right); queueList.appendChild(li); }); }
+  queueList.innerHTML=''; incomingQueue.slice(1).forEach(q=>{ const li=document.createElement('li'); const left=document.createElement('div'); const right=document.createElement('div'); const toName=q.toFriendly || getFriendlyNameForNumber(q.to||''); left.textContent = toName ? `${q.from} → ${toName}` : q.from; const btn=document.createElement('button'); btn.className='secondary'; btn.textContent='Answer'; btn.onclick=()=>{ try{ if(activeConnection && activeConnection.disconnect) activeConnection.disconnect(); }catch(e){} callPhase='Connecting'; try{ callPeer = q && q.from ? q.from : callPeer; }catch(_){ } renderDialerState(); try{ openFlyout(); activateTab('keypad'); }catch(_){ } setTimeout(()=>{ try{ q.conn && q.conn.accept(); activeConnection=q.conn; callActive=true; renderCallModal(); }catch(e){} incomingQueue=incomingQueue.filter(x=>x!==q); renderCallModal(); },300); }; right.appendChild(btn); li.appendChild(left); li.appendChild(right); queueList.appendChild(li); }); }
 
 // Modal controls
 if(callModalClose) callModalClose.onclick=()=>{ modalMinimized=true; renderCallModal(); };
@@ -218,7 +282,7 @@ if(callModalOverlay){ callModalOverlay.addEventListener('click',(e)=>{ if(e.targ
 document.addEventListener('keydown',(e)=>{ if(e.key==='Escape'){ modalMinimized=true; renderCallModal(); } });
 if(modalHangupBtn) modalHangupBtn.onclick=()=>{ try{ hangupBtn.click(); }catch(e){} };
 if(modalMuteBtn) modalMuteBtn.onclick=()=>{ try{ if(activeConnection && typeof activeConnection.mute==='function'){ const next=!isMuted; activeConnection.mute(next); isMuted=next; renderDialerState(); renderCallModal(); } }catch(e){ console.warn('mute failed',e);} };
-if(modalAnswerBtn) modalAnswerBtn.onclick=()=>{ const next=incomingQueue[0]; if(!next) return; callPhase='Connecting'; callStartTs = Date.now(); startCallTimer(); try{ if(activeConnection && activeConnection.disconnect) activeConnection.disconnect(); }catch(_){ } try{ callPeer = next && next.from ? next.from : callPeer; }catch(_){ }
+if(modalAnswerBtn) modalAnswerBtn.onclick=()=>{ const next=incomingQueue[0]; if(!next) return; lastEndedCall = { peer: '', duration: '', timestamp: '', wasActive: false, phase: '' }; callPhase='Connecting'; try{ if(activeConnection && activeConnection.disconnect) activeConnection.disconnect(); }catch(_){ } try{ callPeer = next && next.from ? next.from : callPeer; }catch(_){ }
   if(next.conn && typeof next.conn.accept==='function'){ try{ next.conn.accept(); activeConnection=next.conn; callActive=true; }catch(e){} incomingQueue.shift(); } else { next.autoAnswer = true; /* keep item; it will accept when conn merges */ }
   try{ openFlyout(); activateTab('keypad'); }catch(_){ }
   renderDialerState(); renderCallModal(); };
@@ -236,6 +300,7 @@ function renderThread(events){ if(!threadEl) return; threadEl.innerHTML=''; thre
 // Call controls
 function startCall(number){ try{ if(typeof window._placeOutboundCall==='function'){ window._placeOutboundCall(number); return; } }catch(_){ }
   if(!device) return;
+  lastEndedCall = { peer: '', duration: '', timestamp: '', wasActive: false, phase: '' };
   phoneNumberInput.value=number;
   const params={ To:number };
   if (typeof AGENT_ID !== 'undefined' && AGENT_ID) params.Agent = AGENT_ID;
@@ -253,7 +318,7 @@ function startCall(number){ try{ if(typeof window._placeOutboundCall==='function
   statusDiv.textContent=`Calling ${params.To}...`;
   const conn=device.connect({ params });
   if(conn){
-    activeConnection=conn; callActive=true; callPeer=number; callPhase='Connecting'; startCallTimer();
+    activeConnection=conn; callActive=true; callPeer=number; callPhase='Connecting';
     try{ if(typeof window._renderFlyoutDialerState==='function') window._renderFlyoutDialerState(); }catch(_){ }
     if(typeof window._openDialer==='function'){
       try{ window._openDialer(number); }catch(_){ }
@@ -391,10 +456,9 @@ if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Ente
       } else {
         const ans=document.createElement('button'); ans.className='primary'; ans.textContent='Answer'; if(!q.conn){ ans.title='Connecting…'; }
         ans.onclick=()=>{
+          lastEndedCall = { peer: '', duration: '', timestamp: '', wasActive: false, phase: '' };
           try { if(activeConnection && activeConnection.disconnect) activeConnection.disconnect(); } catch(e){ console.warn('Failed to disconnect active call', e); }
           callPhase='Connecting';
-          callStartTs = Date.now();
-          startCallTimer();
           renderDialerState();
           // reflect peer and move to keypad view
           try { callPeer = q && q.from ? q.from : callPeer; } catch(_){}
@@ -470,55 +534,51 @@ if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Ente
   // Expose to global so the global call timer can refresh it periodically
   try { window._renderFlyoutDialerState = renderDialerState; } catch(_){}
 
-  async function placeOutboundCall(num, from){ if(!device) return; if(!num) return; try{ const params = { To: num }; if(from) params.CallerId = from; if(AGENT_ID) params.Agent = AGENT_ID; callPeer = num; callPhase='Connecting'; callStartTs = Date.now(); startCallTimer(); renderDialerState(); const conn = device.connect({ params }); if(conn){ activeConnection=conn; callActive=true; isMuted=false; try{ if(typeof conn.on==='function'){ conn.on('ringing', ()=>{ callPhase='Ringing'; renderDialerState(); }); conn.on('disconnect', ()=>{ callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); }); conn.on('cancel', ()=>{ callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); }); } }catch(_){} } }catch(e){ console.error('[flyout] placeOutboundCall error', e);} }
-
-  // --- Robust handler functions for Flyout controls ---
-  function onFlyoutHangup() {
-    try { if (activeConnection && typeof activeConnection.disconnect === 'function') { activeConnection.disconnect(); } } catch(_) {}
-    try { if (device && typeof device.disconnectAll === 'function') { device.disconnectAll(); } } catch(_) {}
-    // reset local state immediately for responsive UI; Twilio events will confirm
-    callActive = false; activeConnection = null; isMuted = false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null;
-    renderDialerState(); renderQueue();
-  }
-
-  function onFlyoutMuteToggle() {
-    if (!activeConnection || typeof activeConnection.mute !== 'function') return;
-    try {
-      const next = !isMuted;
-      activeConnection.mute(next);
-      isMuted = next;
-      renderDialerState();
-      renderQueue();
-    } catch(_) {}
-  }
-
-  // debug helpers
-  window.__flyoutHangup = onFlyoutHangup;
-  window.__flyoutToggleMute = onFlyoutMuteToggle;
-
-  function wireKeypad(){ keypadKeys.forEach(k=>{ k.addEventListener('click', ()=>appendDigit(k.textContent.trim())); }); if(flyoutBackspace){ flyoutBackspace.addEventListener('mousedown', ()=>{ backspaceOnce(); backspaceTimer = setTimeout(()=>{ clearDisplay(); setDialValue(''); }, 600); }); ['mouseup','mouseleave','touchend','blur','click'].forEach(ev=>flyoutBackspace.addEventListener(ev, ()=>{ if(backspaceTimer){ clearTimeout(backspaceTimer); backspaceTimer=null; } })); }
-    if (flyoutCall) {
-      flyoutCall.addEventListener('click', () => {
-        const number = getDialValue().trim();
-        if (callActive) { onFlyoutHangup(); return; }
-        if (!number) return;
-        // keep From selectors in sync
-        if (flyoutFromSelect && fromSelect) {
-          try { fromSelect.value = flyoutFromSelect.value || fromSelect.value; } catch(_) {}
+  async function placeOutboundCall(num, from){
+  if(!device) return;
+  if(!num) return;
+  try {
+    const params = { To: num };
+    if(from) params.CallerId = from;
+    if(AGENT_ID) params.Agent = AGENT_ID;
+    callPeer = num;
+    callPhase = 'Connecting';
+    renderDialerState();
+    const conn = device.connect({ params });
+    if (conn) {
+      activeConnection = conn;
+      callActive = true;
+      isMuted = false;
+      try {
+        if (typeof conn.on === 'function') {
+          conn.on('ringing', () => { callPhase = 'Ringing'; renderDialerState(); });
+          conn.on('accept', () => {
+            callPhase = 'Connected';
+            if (!callStartTs) {
+              callStartTs = Date.now();
+              startCallTimer();
+            }
+            renderDialerState();
+            renderQueue();
+            renderCallModal();
+          });
+          conn.on('disconnect', () => { callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); });
+          conn.on('cancel', () => { callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); });
+          conn.on('error', () => { callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); });
         }
-        placeOutboundCall(number, flyoutFromSelect && flyoutFromSelect.value);
-      });
+      } catch (_) {}
+      try {
+        if (typeof conn.status === 'function' && conn.status() === 'open' && !callStartTs) {
+          callPhase = 'Connected';
+          callStartTs = Date.now();
+          startCallTimer();
+        }
+      } catch (_) {}
     }
-    if (flyoutMute) {
-      flyoutMute.addEventListener('click', onFlyoutMuteToggle);
-    }
-    // Number line click focuses hidden input
-    if(dialDisplay){ dialDisplay.addEventListener('click', focusDial); }
+  } catch (e) {
+    console.error('[flyout] placeOutboundCall error', e);
   }
-
-  // From select sync
-  function syncFromOptions(){ if(!flyoutFromSelect || fromSynced) return; try{ flyoutFromSelect.innerHTML=''; if(fromSelect){ Array.from(fromSelect.options).forEach(opt=>{ const o=document.createElement('option'); o.value=opt.value; o.textContent=opt.textContent; flyoutFromSelect.appendChild(o); }); flyoutFromSelect.value = fromSelect.value || (flyoutFromSelect.options[0] && flyoutFromSelect.options[0].value) || ''; fromSynced=true; }
-  }catch(_){}}
+}
   if(flyoutFromSelect){ flyoutFromSelect.addEventListener('change', ()=>{ try{ if(fromSelect) fromSelect.value = flyoutFromSelect.value; }catch(_){} }); }
 
   // Open/close + hotkeys
