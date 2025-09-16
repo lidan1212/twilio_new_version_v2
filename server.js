@@ -1455,10 +1455,15 @@ app.post('/hangup', async (req, res) => {
 });
 
 // Real-time updates with Socket.io
-io.on('connection', (socket) => {
+io.on('connection', async (socket) => {
   console.log('A user connected');
   socket.emit('update-log', callLog); // Send current log to the new user
-  socket.emit('conversations:all', summarizeConversations());
+  try {
+    const list = await summarizeConversations();
+    socket.emit('conversations:all', list);
+  } catch (e) {
+    console.warn('[socket] summarize conversations failed', e && e.message ? e.message : e);
+  }
   socket.on('disconnect', () => {
     console.log('User disconnected');
   });
