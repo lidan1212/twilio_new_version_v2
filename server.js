@@ -449,10 +449,21 @@ async function summarizeConversationsDB() {
   try {
     // Pull recent window from both messages and calls, then fold in memory
     const sinceIso = new Date(Date.now() - 14*24*3600*1000).toISOString(); // last 14 days
-    const [mRes, cRes] = await Promise.all([
-      supa.from('messages').select('timestamp, from_number, to_number, body, direction, agent, username').gte('timestamp', sinceIso).order('timestamp', { ascending: false }).limit(2000),
-      supa.from('calls').select('timestamp, from_number, to_number, status, direction, agent, answered_by, agent_username, answered_by_username, answered_username, username').gte('timestamp', sinceIso).order('timestamp', { ascending: false }).limit(2000),
+    const messageSelect = 'timestamp, from_number, to_number, body, direction, agent, username';
+    const callSelect = 'timestamp, from_number, to_number, status, direction, agent, answered_by, agent_username, answered_by_username, answered_username, username';
+    let [mRes, cRes] = await Promise.all([
+      supa.from('messages').select(messageSelect).gte('timestamp', sinceIso).order('timestamp', { ascending: false }).limit(2000),
+      supa.from('calls').select(callSelect).gte('timestamp', sinceIso).order('timestamp', { ascending: false }).limit(2000),
     ]);
+
+    if (mRes.error && mRes.error.message && /column/i.test(mRes.error.message || '')) {
+      console.warn('[conv] summarize messages fallback', mRes.error.message);
+      mRes = await supa.from('messages').select('timestamp, from_number, to_number, body, direction, agent').gte('timestamp', sinceIso).order('timestamp', { ascending: false }).limit(2000);
+    }
+    if (cRes.error && cRes.error.message && /column/i.test(cRes.error.message || '')) {
+      console.warn('[conv] summarize calls fallback', cRes.error.message);
+      cRes = await supa.from('calls').select('timestamp, from_number, to_number, status, direction, agent, answered_by').gte('timestamp', sinceIso).order('timestamp', { ascending: false }).limit(2000);
+    }
     const list = new Map();
     function touch(number, ev){
       const prev = list.get(number) || { number, lastAt: null, count: 0, lastType: null, lastDirection: null, lastText: '' };
