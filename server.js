@@ -1109,7 +1109,7 @@ app.get('/conversations/:number', async (req, res) => {
     if (supa) {
       const [mRes, cRes] = await Promise.all([
         supa.from('messages').select('timestamp, from_number, to_number, body, direction, agent').or(`from_number.eq.${num},to_number.eq.${num}`).order('timestamp',{ ascending:true }).limit(2000),
-        supa.from('calls').select('timestamp, from_number, to_number, status, direction, duration_sec, recording_sid, recording_url, call_sid').or(`from_number.eq.${num},to_number.eq.${num}`).order('timestamp',{ ascending:true }).limit(2000),
+        supa.from('calls').select('timestamp, from_number, to_number, status, direction, duration_sec, recording_sid, recording_url, call_sid, agent, answered_by').or(`from_number.eq.${num},to_number.eq.${num}`).order('timestamp',{ ascending:true }).limit(2000),
       ]);
       const events = [];
       if (!mRes.error && Array.isArray(mRes.data)){
@@ -1119,7 +1119,7 @@ app.get('/conversations/:number', async (req, res) => {
       }
       if (!cRes.error && Array.isArray(cRes.data)){
         for (const c of cRes.data){
-          events.push({ type:'call', timestamp: c.timestamp, direction: (normalizeNumber(c.from_number)===num ? 'inbound' : 'outbound'), status: c.status, durationSec: c.duration_sec||null, from: normalizeNumber(c.from_number||''), to: normalizeNumber(c.to_number||''), recordingSid: c.recording_sid||null, recordingUrl: c.recording_url||null, callSid: c.call_sid||null });
+          events.push({ type:'call', timestamp: c.timestamp, direction: (normalizeNumber(c.from_number)===num ? 'inbound' : 'outbound'), status: c.status, durationSec: c.duration_sec||null, from: normalizeNumber(c.from_number||''), to: normalizeNumber(c.to_number||''), recordingSid: c.recording_sid||null, recordingUrl: c.recording_url||null, callSid: c.call_sid||null, agent: c.agent || null, answeredBy: c.answered_by || null });
         }
       }
       events.sort((a,b)=> String(a.timestamp||'').localeCompare(String(b.timestamp||'')));
