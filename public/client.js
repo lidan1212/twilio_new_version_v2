@@ -1,5 +1,4 @@
 console.log('[client] script loaded');
-
 // Agent identity from session
 let AGENT_ID = null;
 
@@ -98,6 +97,31 @@ async function setupSocket(){ try{ if(typeof io==='undefined') await loadScript(
         if (!found) { incomingQueue.push({ conn:null, from:e.from, to:e.to, toFriendly:e.toFriendlyName, callSid:e.callSid, autoAnswer:false }); }
         renderCallModal();
       });
+      socket.on('call-status:update', (payload) => {
+        try {
+          if (!payload || !payload.status) return;
+          const status = String(payload.status || '').toLowerCase();
+          const endStates = ['completed','disconnected','canceled','failed','busy','no-answer'];
+          if (!endStates.includes(status)) return;
+          const currentSid = activeConnection && activeConnection.parameters && (activeConnection.parameters.CallSid || activeConnection.parameters.callSid);
+          if (currentSid && payload.callSid && currentSid !== payload.callSid) return;
+          if (typeof window._finishCall === 'function') {
+            window._finishCall(activeConnection || null);
+          } else {
+            callActive = false;
+            activeConnection = null;
+            callPhase = 'Disconnected';
+            stopCallTimer();
+            callStartTs = null;
+            isMuted = false;
+            try { callPeer = null; } catch(_){}
+            try { renderDialerState(); } catch(_){}
+            renderCallModal();
+          }
+        } catch (err) {
+          console.warn('call-status:update handler error', err);
+        }
+      });
     } }catch(e){ console.warn('socket setup failed',e);} }
 
 // Token + Device
@@ -107,44 +131,12 @@ async function initializeDevice(){
   try {
     if(!cachedToken) await fetchToken();
     if(typeof Twilio==='undefined') throw new Error('Twilio SDK failed to load');
-    device = new Twilio.Device(cachedToken.token, { codecPreferences: ['opus','pcmu'], logLevel: 'debug', allowIncomingWhileBusy: true });
+    device=new Twilio.Device(cachedToken.token,{ codecPreferences:['opus','pcmu'], logLevel:'debug', allowIncomingWhileBusy: true });
 
-    // Helper to clean up call state; defined here to close over the current state
-    const finishCall = (conn = null) => {
-      callActive = false;
-      activeConnection = null;
-      callPhase = 'Disconnected';
-      stopCallTimer();
-      callStartTs = null;
-      isMuted = false;
-      if (conn) {
-        try {
-          incomingQueue = (incomingQueue || []).filter(it => !(it && it.conn && it.conn === conn));
-        } catch (_) {}
-      }
-      try { callPeer = null; } catch (_) {}
-      try { renderDialerState(); } catch (_) {}
-      renderCallModal();
-      try {
-        renderQueue();
-        updateBadges();
-      } catch (_) {}
-      // After a short delay, reset to Idle if no other calls became active
-      setTimeout(() => {
-        if (!callActive) {
-          callPhase = 'Idle';
-          try { renderDialerState(); } catch (_) {}
-        }
-      }, 1000);
-    };
-
-    // When the device is ready
     device.on('registered',()=>{ statusDiv.textContent='Ready to make calls'; callBtn.disabled=false; callPhase='Idle'; try{ renderDialerState(); }catch(_){} });
     device.on('unregistered',()=>{ statusDiv.textContent='Device unregistered'; callBtn.disabled=true; hangupBtn.disabled=true; callPhase='Disconnected'; try{ renderDialerState(); }catch(_){} });
-    // Device-level errors: log and ensure cleanup
-    device.on('error',(e)=>{ console.error('Twilio.Device Error:',e); statusDiv.textContent='Error: '+(e&&e.message?e.message:String(e)); try{ if(typeof finishCall === 'function') finishCall(); }catch(_){} });
+    device.on('error',(e)=>{ console.error('Twilio.Device Error:',e); statusDiv.textContent='Error: '+(e&&e.message?e.message:String(e)); try { if (typeof window._finishCall === 'function') window._finishCall(activeConnection || null); } catch(_){} });
 
-    // Handle new incoming connections from the device
     device.on('incoming',(connection)=>{
       const from=(connection.parameters && (connection.parameters.From||connection.parameters.Caller))||'Unknown';
       const toNum=(connection.parameters && (connection.parameters.To||connection.parameters.Called))||'';
@@ -165,9 +157,24 @@ async function initializeDevice(){
       try{ renderQueue(); updateBadges(); }catch(_){ }
     });
 
-    // (finishCall definition moved above device handlers)
+    const finishCall = (conn=null) => {
+      callActive=false;
+      activeConnection=null;
+      callPhase='Disconnected';
+      stopCallTimer();
+      callStartTs=null;
+      isMuted=false;
+      if(conn){
+        try{ incomingQueue = (incomingQueue||[]).filter(it=> !(it && it.conn && it.conn===conn)); }catch(_){ }
+      }
+      try{ callPeer=null; }catch(_){ }
+      try{ renderDialerState(); }catch(_){ }
+      renderCallModal();
+      try{ renderQueue(); updateBadges(); }catch(_){ }
+      setTimeout(()=>{ if(!callActive){ callPhase='Idle'; try{ renderDialerState(); }catch(_){ } } }, 1000);
+    };
+    try { window._finishCall = finishCall; } catch(_){}
 
-    // When a connection is established to Twilio, listen for its events
     device.on('connect',(connection)=>{
       callActive=true; activeConnection=connection; callPhase='Connected';
       if(!callStartTs) callStartTs=Date.now();
@@ -188,16 +195,12 @@ async function initializeDevice(){
         if(typeof connection.on==='function'){
           connection.on('disconnect', () => finishCall(connection));
           connection.on('cancel', () => finishCall(connection));
-          // Also handle unexpected errors as call end
-          connection.on('error', () => finishCall(connection));
         }
       } catch(_){ }
     });
 
-    // When the device disconnects (e.g. network or remote hangup) pass through to finishCall
-    device.on('disconnect',(conn)=>{ finishCall(conn); });
+    device.on('disconnect',()=>{ finishCall(); });
 
-    // Register device
     device.register();
   }catch(err){ console.error('[client] init error:',err); statusDiv.textContent='Could not fetch token: '+(err&&err.message?err.message:String(err)); }
 }
@@ -261,8 +264,6 @@ function startCall(number){ try{ if(typeof window._placeOutboundCall==='function
         conn.on('ringing',()=>{ statusDiv.textContent='Ringing…'; callPhase='Ringing'; try{ if(typeof window._renderFlyoutDialerState==='function') window._renderFlyoutDialerState(); }catch(_){ } });
         conn.on('disconnect',()=>{ statusDiv.textContent='Call ended'; callBtn.disabled=false; hangupBtn.disabled=true; activeConnection=null; callActive=false; callPhase='Disconnected'; stopCallTimer(); callPeer=null; try{ if(typeof window._renderFlyoutDialerState==='function') window._renderFlyoutDialerState(); }catch(_){ } renderCallModal(); });
         conn.on('cancel',()=>{ statusDiv.textContent='Call canceled'; callBtn.disabled=false; hangupBtn.disabled=true; activeConnection=null; callActive=false; callPhase='Disconnected'; stopCallTimer(); callPeer=null; try{ if(typeof window._renderFlyoutDialerState==='function') window._renderFlyoutDialerState(); }catch(_){ } renderCallModal(); });
-        // Ensure errors also end the call
-        conn.on('error',()=>{ statusDiv.textContent='Call error'; callBtn.disabled=false; hangupBtn.disabled=true; activeConnection=null; callActive=false; callPhase='Disconnected'; stopCallTimer(); callPeer=null; try{ if(typeof window._renderFlyoutDialerState==='function') window._renderFlyoutDialerState(); }catch(_){ } renderCallModal(); });
       }
     }catch(e){ console.warn('conn listeners error',e); }
   }
@@ -287,7 +288,7 @@ if(sendMessageBtn) sendMessageBtn.addEventListener('click', async ()=>{ const te
 if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); sendMessageBtn && sendMessageBtn.click(); }});
 
 // Boot
-(async function bootstrap(){ try{
+(async function bootstrap(){ try{ 
   // ensure signed-in
   try {
     const r = await fetch('/auth/me');
@@ -469,10 +470,7 @@ if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Ente
   // Expose to global so the global call timer can refresh it periodically
   try { window._renderFlyoutDialerState = renderDialerState; } catch(_){}
 
-  async function placeOutboundCall(num, from){ if(!device) return; if(!num) return; try{ const params = { To: num }; if(from) params.CallerId = from; if(AGENT_ID) params.Agent = AGENT_ID; callPeer = num; callPhase='Connecting'; callStartTs = Date.now(); startCallTimer(); renderDialerState(); const conn = device.connect({ params }); if(conn){ activeConnection=conn; callActive=true; isMuted=false; try{ if(typeof conn.on==='function'){ conn.on('ringing', ()=>{ callPhase='Ringing'; renderDialerState(); }); conn.on('disconnect', ()=>{ callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); }); conn.on('cancel', ()=>{ callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); });
-          // Also handle errors to finish call properly
-          conn.on('error', ()=>{ callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); });
-        } }catch(_){} } }catch(e){ console.error('[flyout] placeOutboundCall error', e);} }
+  async function placeOutboundCall(num, from){ if(!device) return; if(!num) return; try{ const params = { To: num }; if(from) params.CallerId = from; if(AGENT_ID) params.Agent = AGENT_ID; callPeer = num; callPhase='Connecting'; callStartTs = Date.now(); startCallTimer(); renderDialerState(); const conn = device.connect({ params }); if(conn){ activeConnection=conn; callActive=true; isMuted=false; try{ if(typeof conn.on==='function'){ conn.on('ringing', ()=>{ callPhase='Ringing'; renderDialerState(); }); conn.on('disconnect', ()=>{ callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); }); conn.on('cancel', ()=>{ callActive=false; activeConnection=null; isMuted=false; callPhase='Disconnected'; stopCallTimer(); callStartTs=null; callPeer=null; renderDialerState(); renderQueue(); setTimeout(()=>{ if(!callActive){ callPhase='Idle'; renderDialerState(); } }, 1000); }); } }catch(_){} } }catch(e){ console.error('[flyout] placeOutboundCall error', e);} }
 
   // --- Robust handler functions for Flyout controls ---
   function onFlyoutHangup() {
@@ -521,7 +519,7 @@ if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Ente
   // From select sync
   function syncFromOptions(){ if(!flyoutFromSelect || fromSynced) return; try{ flyoutFromSelect.innerHTML=''; if(fromSelect){ Array.from(fromSelect.options).forEach(opt=>{ const o=document.createElement('option'); o.value=opt.value; o.textContent=opt.textContent; flyoutFromSelect.appendChild(o); }); flyoutFromSelect.value = fromSelect.value || (flyoutFromSelect.options[0] && flyoutFromSelect.options[0].value) || ''; fromSynced=true; }
   }catch(_){}}
-  if(flyoutFromSelect){ flyoutFromSelect.addEventListener('change', ()=>{ try{ if(fromSelect) fromSelect.value = flyoutFromSelect.value; }catch(_){ } }); }
+  if(flyoutFromSelect){ flyoutFromSelect.addEventListener('change', ()=>{ try{ if(fromSelect) fromSelect.value = flyoutFromSelect.value; }catch(_){} }); }
 
   // Open/close + hotkeys
   if(toggleBtn) toggleBtn.addEventListener('click', toggleFlyout);
@@ -549,7 +547,7 @@ if(messageInput) messageInput.addEventListener('keydown',(e)=>{ if(e.key==='Ente
       try{ beep(); }catch(_){ }
       try{ openFlyout(); activateTab('queue'); }catch(_){ }
     });
-  }catch(_){} }
+  }catch(_){}}
 
   // Boot helpers
   function boot(){ try{ syncFromOptions(); renderRecents(); renderQueue(); wireKeypad(); loadRecents(); activateTab('keypad'); updateBadges(); }catch(e){ console.warn('flyout boot error',e);} }
