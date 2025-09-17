@@ -4,21 +4,34 @@
   "description": "",
   "main": "server.js",
   "scripts": {
-    "configure:number": "node scripts/configure-number.js",
     "start": "node server.js",
-    "dev": "node server.js",
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "build:dev": "vite build --mode development",
+    "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
+    "preview": "vite preview",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "@twilio/voice-sdk": "2.11.1",
+    "@radix-ui/react-tabs": "^1.1.13",
     "@supabase/supabase-js": "^2.45.0",
+    "@twilio/voice-sdk": "2.11.1",
     "dotenv": "^17.2.2",
     "express": "^5.1.0",
     "pg": "^8.11.3",
     "socket.io": "^4.8.1",
-    "twilio": "^5.9.0"
+    "twilio": "^5.9.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "vite": "^5.4.0",
+    "typescript": "^5.6.2",
+    "eslint": "^9.9.1",
+    "@types/react": "^18.3.5",
+    "@types/react-dom": "^18.3.0"
   }
 }
